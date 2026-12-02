@@ -17,7 +17,6 @@ if (Test-Path $old) {
     --icon "$root\assets\drum-finder.ico" `
     --paths "$root\scripts" `
     --add-data "$root\assets;assets" `
-    --add-data "$root\chrome-extension;chrome-extension" `
     --distpath "$root\release" `
     --workpath $work `
     --specpath $work `

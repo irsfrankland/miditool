@@ -255,7 +255,8 @@ def place_tab(
     out: list[list[int]] = []
     last_on_string: dict[int, list[int]] = {}
     bars = len(bounds) - 1
-    for bar, start, share, string, fret, flags in notes.notes:
+    for item in notes.notes:
+        bar, start, share, string, fret, flags = item[:6]
         if half:
             midi_bar, inner, portion = bar // 2 + 1 + shift, (bar % 2) / 2, 0.5
         else:

@@ -7,6 +7,7 @@ import time
 import tkinter as tk
 import unittest
 import wave
+from types import SimpleNamespace
 
 from tests import support  # noqa: F401
 
@@ -127,6 +128,30 @@ class Chart(unittest.TestCase):
         for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<ButtonPress-1>", "<ButtonRelease-1>", "<ButtonPress-3>", "<ButtonRelease-3>", "<Motion>", "<MouseWheel>"):
             self.chart.canvas.event_generate(sequence, x=40, y=40)
         self.root.update()
+
+    def test_dragging_moves_the_chart_and_a_click_selects_a_bar(self):
+        self.draw(80)
+        chart = self.chart
+        chosen = []
+        chart.on_bar_click = chosen.append
+        y = chart.plot_top + 8
+        x = chart.pad + 4
+        start = chart.canvas.xview()
+        chart._press(SimpleNamespace(x=x + 40, y=y, state=0))
+        chart._motion(SimpleNamespace(x=x - 40, y=y, state=0))
+        chart._release(SimpleNamespace(x=x - 40, y=y, state=0))
+        self.assertNotEqual(chart.canvas.xview(), start)
+        self.assertEqual(chosen, [])
+        chart._press(SimpleNamespace(x=x, y=y, state=0))
+        chart._release(SimpleNamespace(x=x, y=y, state=0))
+        self.assertEqual(chosen, [chart.bar_at(SimpleNamespace(x=x, y=y))])
+        ranges = []
+        chart.on_bars_chosen = lambda start_bar, end_bar: ranges.append((start_bar, end_bar))
+        chart._press(SimpleNamespace(x=x, y=y, state=0x0001))
+        chart._motion(SimpleNamespace(x=x + chart.step * 3, y=y, state=0x0001))
+        chart._release(SimpleNamespace(x=x + chart.step * 3, y=y, state=0x0001))
+        self.assertEqual(len(ranges), 1)
+        self.assertGreater(ranges[0][1], ranges[0][0])
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,17 +42,18 @@ import drum_roll
 import build_section_chart as chart
 import keep_tracks
 import midi_export
-from chrome_bridge import ChromeBridge
 import songsterr
 import string_synth
 import suggest_sections
 import tab_roll
+import theme
 from pedal_sim import PedalMachine, PedalWindow
+import preview_ui
 from preview_ui import ROLE, SectionChart, bar_lanes, render_section
 
 FROZEN = bool(getattr(sys, "frozen", False))
 if FROZEN:
-    # The packaged .exe: read-only files (icon, Chrome helper) sit beside it,
+    # The packaged .exe: read-only files (the icon) sit beside it,
     # and everything the app writes goes to the user's own folders.
     BUNDLE = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
     ROOT = Path.home() / "Documents" / "MidiTool"
@@ -81,6 +82,21 @@ HOVER = "#2c313c"
 ACCENT_HOVER = "#f0b35c"
 DISABLED = "#2a2d34"
 DISABLED_TEXT = "#8a867e"
+
+
+def install_theme(name: str, overrides: dict | None = None) -> str:
+    """Copy a color scheme into every module that draws with it. An unknown name becomes Ink."""
+    chosen = theme.apply(name, overrides)
+    for key, value in theme.applied_ui().items():
+        globals()[key] = value
+    return chosen
+
+
+def page_is_dark() -> bool:
+    """True when the window background is dark enough for a dark title bar."""
+    return drum_roll.luminance(INK) < 0.45
+
+
 UI_FONT = "FinderUI"
 TITLE_FONT = "FinderTitle"
 REPORT_FONT = "FinderMono"
@@ -106,6 +122,15 @@ DIVISIONS = (
     ("ending", "Ending", False),
 )
 
+# Song-list artist rows: click the star to pin favorites to the top.
+STAR_ON = "★"
+STAR_OFF = "☆"
+# What the Find online box can list from Songsterr: (label, part kind).
+SONGSTERR_SEARCH_KINDS = (("Drum tabs", "drums"), ("Guitar tabs", "guitar"), ("Bass tabs", "bass"))
+
+# Named lists ("folders") at the top of the song list. A song joins one with "lists": ["Name"] in its entry.
+LIST_MARK = "≡"
+
 
 @dataclass
 class Hit:
@@ -115,6 +140,7 @@ class Hit:
     download_url: str
     more: bool = False
     tab: songsterr.Tab | None = None
+    note: str = ""  # shown after the title in the results list
 
 
 class Web:
@@ -211,7 +237,7 @@ def search_midiworld(web: Web, query: str) -> tuple[list[Hit], bool]:
     return found, more
 
 
-def search(artist: str, song: str, sites: list[str]) -> tuple[list[Hit], str]:
+def search(artist: str, song: str, sites: list[str], tab_kind: str = "drums") -> tuple[list[Hit], str]:
     query = " ".join(part for part in (artist.strip(), song.strip()) if part)
     web = Web()
     notes: list[str] = []
@@ -245,7 +271,7 @@ def search(artist: str, song: str, sites: list[str]) -> tuple[list[Hit], str]:
     if "MIDIWORLD" in sites:
         attempt("MIDIWORLD", midiworld)
     if "Songsterr" in sites:
-        attempt("Songsterr", lambda: hits.extend(search_songsterr(query)))
+        attempt("Songsterr", lambda: hits.extend(search_songsterr(query, tab_kind)))
     if failed and len(failed) == len(sites):
         raise RuntimeError("The search failed: " + "; ".join(failed))
     if failed:
@@ -254,13 +280,22 @@ def search(artist: str, song: str, sites: list[str]) -> tuple[list[Hit], str]:
     return hits, " ".join(notes)
 
 
-def search_songsterr(query: str) -> list[Hit]:
-    """Songsterr songs with a drum part. Downloading one turns that part into a MIDI."""
+def search_songsterr(query: str, kind: str = "drums") -> list[Hit]:
+    """Songsterr songs with a drum part, or with a guitar or bass part. Downloading one turns its drum part into a MIDI.
+
+    A guitar or bass search says whether each song has drums; one without cannot be built into a MIDI.
+    """
     found = []
-    for tab in songsterr.search_tabs(query):
-        part = next((part for part in tab.parts if part.index == tab.drum_track), None)
+    for tab in songsterr.search_tabs(query, kind=kind):
+        if kind == "drums":
+            part = next((part for part in tab.parts if part.index == tab.drum_track), None)
+            note = ""
+        else:
+            part = tab.best_part(kind)
+            note = "  ·  with drums" if tab.drum_track is not None else "  ·  NO DRUMS"
         player = f"  ·  {part.name}" if part and part.name not in ("Drums", "Unnamed part") else ""
-        found.append(Hit("Songsterr", f"{tab.artist} — {tab.title}{player}", tab.url, "", tab=tab))
+        page = tab.url if tab.drum_track is not None or part is None else tab.part_url(part.index)
+        found.append(Hit("Songsterr", f"{tab.artist} — {tab.title}{player}", page, "", tab=tab, note=note))
     return found
 
 
@@ -403,6 +438,8 @@ CHART_MIN = 300
 # Playback speed as a share of the song's own tempo. Slower than this makes the preview file very long.
 MIN_SPEED = 0.25
 MAX_SPEED = 2.0
+# One-click practice speeds, as a share of the song's own tempo.
+SPEED_PRESETS = (0.9, 0.75, 0.5, 0.25)
 KEEP_SESSIONS = 20
 MIDI_SUFFIXES = {".mid", ".midi", ".kar"}
 COVER_SIZE = 88
@@ -835,6 +872,8 @@ def add_to_list(
     replaced = False
     for index, current in enumerate(catalog["songs"]):
         if current["id"] == slug:
+            if current.get("lists"):
+                entry["lists"] = list(current["lists"])
             catalog["songs"][index] = entry
             replaced = True
             break
@@ -880,7 +919,10 @@ _FONTS: dict[str, tkfont.Font] = {}
 
 def make_fonts(root: tk.Misc) -> None:
     for name, (family, size, weight) in FONT_SPECS.items():
-        _FONTS[name] = tkfont.Font(root, name=name, family=family, size=size, weight=weight)
+        if name in _FONTS:
+            _FONTS[name].configure(family=family, size=size, weight=weight)
+        else:
+            _FONTS[name] = tkfont.Font(root, name=name, family=family, size=size, weight=weight)
 
 
 def scale_fonts(root: tk.Misc, scale: float) -> None:
@@ -1126,11 +1168,11 @@ def apply_theme(root: tk.Tk) -> None:
     style.layout("Songs.Treeview", [("Songs.Treeview.treearea", {"sticky": "nswe"})])
 
 
-def dark_titlebar(window: tk.Misc) -> None:
+def dark_titlebar(window: tk.Misc, dark: bool = True) -> None:
     try:
         window.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
-        value = ctypes.c_int(1)
+        value = ctypes.c_int(1 if dark else 0)
         for attribute in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)
@@ -1434,6 +1476,48 @@ class Flow(ttk.Frame):
             self.configure(height=height)
 
 
+class NeckDock(ttk.Frame):
+    """The guitar fretboard and the cello neck. They stay put while the page scrolls.
+
+    When the pictures are taller than the window, the wheel over them moves the pictures.
+    """
+
+    def __init__(self, parent: tk.Misc) -> None:
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, bg=INK, highlightthickness=0, bd=0, width=10, height=10)
+        self.canvas.pack(fill="both", expand=True)
+        self.inner = ttk.Frame(self.canvas)
+        self.inner.dock = self
+        self.window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self._width = 0
+        self._fitting = False
+        self.inner.bind("<Configure>", lambda _event: self.fit())
+        self.canvas.bind("<Configure>", lambda _event: self.fit())
+
+    def fit(self) -> None:
+        if self._fitting:
+            return
+        self._fitting = True
+        try:
+            self.inner.update_idletasks()
+            width = self.inner.winfo_reqwidth()
+            height = self.inner.winfo_reqheight()
+            if width < 2:
+                return
+            if width != self._width:
+                self._width = width
+                self.canvas.configure(width=width)
+                self.canvas.itemconfigure(self.window, width=width)
+            view = max(self.canvas.winfo_height(), 1)
+            self.canvas.configure(scrollregion=(0, 0, width, max(height, view)))
+        finally:
+            self._fitting = False
+
+    def scroll(self, units: int) -> None:
+        if self.inner.winfo_reqheight() > self.canvas.winfo_height() + 1:
+            self.canvas.yview_scroll(units, "units")
+
+
 class ScrollArea(ttk.Frame):
     """Fills the space it is given, and scrolls when what is inside is taller."""
 
@@ -1500,11 +1584,14 @@ class Finder:
         if ICON.is_file():
             self.root.iconbitmap(default=str(ICON))
         self.settings = load_settings()
+        raw_theme = str(self.settings.get("theme") or "Ink")
+        self.theme_name = install_theme(raw_theme, theme.saved_overrides(self.settings, raw_theme))
+        self.theme_var = tk.StringVar(value=self.theme_name)
         self.root.geometry(start_geometry(self.settings.get("geometry", "")))
         self.root.minsize(860, 520)
         self.root.configure(bg=INK)
         apply_theme(self.root)
-        dark_titlebar(self.root)
+        dark_titlebar(self.root, page_is_dark())
         self.root.bind_all("<Key-space>", self.on_space)
         self.root.bind_all("<Delete>", self.on_delete_key)
         self.root.bind_all("<Left>", self.on_arrow)
@@ -1523,6 +1610,7 @@ class Finder:
         self.show_roll = tk.BooleanVar(self.root, value=True)
         self.roll_source = tk.StringVar(self.root, value="midi")
         self.roll_refs: tuple | None = None
+        self.roll_place: float | None = None  # where the rolls were scrolled to while nothing is playing
         self.roll_tab_key: tuple | None = None
         self.roll_tabs: dict[int, dict] = {}
         self.tab_roll_refs: tuple | None = None
@@ -1542,18 +1630,6 @@ class Finder:
         self.pedal = PedalMachine()
         self.pedal_window: PedalWindow | None = None
         self.pending_pedal = False
-        self.bridge = ChromeBridge()
-        self.follow_chrome = tk.BooleanVar(value=True)
-        self.pending_follow = False
-        self.follow_retry_at = 0.0
-        self.chrome_played: int | None = None
-        self.chrome_mark: tuple | None = None
-        self.chrome_text = ""
-        self.chrome_want = ""
-        self.chrome_want_at = 0.0
-        self.chrome_good: dict | None = None
-        self.chrome_good_at = 0.0
-        self.chrome_slot = 34
         self.loop_start = tk.StringVar()
         self.loop_bars = tk.StringVar()
         self._selecting = False
@@ -1580,6 +1656,10 @@ class Finder:
         self.text_scale = tk.IntVar(value=int(round(float(self.settings.get("textScale", 1.0)) * 100)))
         self._applied_scale: int | None = None
         self._scale_job: str | None = None
+        favs = self.settings.get("favoriteArtists") or []
+        self.favorite_artists = {artist_key(name) for name in favs if isinstance(name, str)}
+        self.song_search = tk.StringVar(self.root, value="")
+        self._song_search_job: str | None = None
         self.build_menus()
 
         outer = ttk.Frame(self.root, padding=(10, 6, 10, 4))
@@ -1634,7 +1714,7 @@ class Finder:
         self.scale_label = ttk.Label(sizer, text="", style="Section.TLabel", width=5)
         self.scale_label.pack(side="left")
 
-        body = tk.PanedWindow(outer, orient=tk.HORIZONTAL, bg=LINE, sashwidth=6, sashrelief=tk.FLAT, bd=0, opaqueresize=True)
+        self.body = body = tk.PanedWindow(outer, orient=tk.HORIZONTAL, bg=LINE, sashwidth=6, sashrelief=tk.FLAT, bd=0, opaqueresize=True)
         body.grid(row=1, column=0, sticky="nsew")
 
         left = ttk.Frame(body, padding=(0, 0, 8, 0))
@@ -1646,12 +1726,32 @@ class Finder:
         songs = ttk.Frame(tabs, padding=(0, 6, 0, 0))
         songs.rowconfigure(1, weight=1)
         songs.columnconfigure(0, weight=1)
-        self.saved_label = ttk.Label(songs, text="", style="Section.TLabel")
-        self.saved_label.grid(row=0, column=0, sticky="w", pady=(0, 4))
-        Tooltip(self.saved_label, "White songs are in the song list with saved ranges. Grey ones are MIDI files in your source folder; click one to parse it.")
+        head = ttk.Frame(songs)
+        head.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        head.columnconfigure(0, weight=1)
+        self.saved_label = ttk.Label(head, text="", style="Section.TLabel")
+        self.saved_label.grid(row=0, column=0, sticky="w")
+        Tooltip(self.saved_label, "White songs are in the song list with saved ranges. Grey ones are MIDI files in your source folder; click one to parse it. Click ★ / ☆ on an artist to pin favorites at the top.")
+        self.song_search_entry = ttk.Entry(head, textvariable=self.song_search)
+        self.song_search_entry.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        Tooltip(self.song_search_entry, "Find a song by title or artist without scrolling the whole list.")
+        self.song_search.trace_add("write", lambda *_args: self.schedule_song_search())
+        song_actions = ttk.Frame(head)
+        song_actions.grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.expand_songs = ttk.Button(
+            song_actions, text="Expand all", style="Small.TButton", command=self.expand_song_artists, takefocus=False
+        )
+        self.expand_songs.pack(side="left")
+        Tooltip(self.expand_songs, "Open every artist group so all songs show.")
+        self.collapse_songs = ttk.Button(
+            song_actions, text="Collapse all", style="Small.TButton", command=self.collapse_song_artists, takefocus=False
+        )
+        self.collapse_songs.pack(side="left", padx=(6, 0))
+        Tooltip(self.collapse_songs, "Close every artist group to the artist names only.")
         saved_holder, self.saved_list = scroll_around(songs, lambda parent: styled_tree(parent))
         saved_holder.grid(row=1, column=0, sticky="nsew")
         self.saved_list.bind("<<TreeviewSelect>>", self.on_saved)
+        self.saved_list.bind("<Button-1>", self.on_song_tree_press, add="+")
         tabs.add(songs, text="Songs")
 
         find = ttk.Frame(tabs, padding=(0, 6, 0, 0))
@@ -1688,11 +1788,22 @@ class Finder:
         sites = ttk.Frame(find)
         sites.grid(row=4, column=0, sticky="w")
         self.use_songsterr = tk.BooleanVar(value=True)
-        songsterr_box = ttk.Checkbutton(sites, text="Songsterr drum tabs", variable=self.use_songsterr)
-        songsterr_box.grid(row=0, column=0, columnspan=2, sticky="w")
+        songsterr_box = ttk.Checkbutton(sites, text="Songsterr", variable=self.use_songsterr)
+        songsterr_box.grid(row=0, column=0, sticky="w")
+        self.songsterr_kind = tk.StringVar(value=SONGSTERR_SEARCH_KINDS[0][0])
+        self.songsterr_kind_box = ttk.Combobox(
+            sites, textvariable=self.songsterr_kind, state="readonly", width=11, style="Flat.TCombobox",
+            values=[label for label, _kind in SONGSTERR_SEARCH_KINDS],
+        )
+        self.songsterr_kind_box.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        Tooltip(
+            self.songsterr_kind_box,
+            "Which Songsterr tabs to list. Guitar and bass tabs are for learning those parts. The MIDI is still built "
+            "from the song's drums, so songs with drums come first and the ones without are marked NO DRUMS.",
+        )
         ttk.Checkbutton(sites, text="MIDIfind", variable=self.use_midifind).grid(row=1, column=0, sticky="w", pady=(2, 0))
         ttk.Checkbutton(sites, text="MIDIWORLD", variable=self.use_midiworld).grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(2, 0))
-        Tooltip(songsterr_box, "Search Songsterr's tabs for any song. Downloading one turns its drum tab into a MIDI.")
+        Tooltip(songsterr_box, "Search Songsterr's tabs for any song. Downloading one turns its drum tab into a MIDI, with its guitar, bass and vocal kept.")
         self.search_button = ttk.Button(find, text="Search", style="Accent.TButton", command=self.on_search)
         self.search_button.grid(row=5, column=0, sticky="ew", pady=6)
         result_holder, self.results = scroll_around(find, lambda parent: styled_list(parent))
@@ -1719,6 +1830,20 @@ class Finder:
         body.add(left, minsize=200, width=260, stretch="never")
         body.add(self.right_area, minsize=520, stretch="always")
         right.columnconfigure(0, weight=1)
+        # The necks sit beside the page, not inside it, so scrolling the song leaves them where they are.
+        self.neck_dock = NeckDock(self.right_area)
+        self.neck_dock.grid(row=0, column=2, sticky="ns", padx=(12, 0))
+        self.neck_dock.grid_remove()
+        self.neck_column = self.neck_dock.inner
+        self.guitarboard = tab_roll.GuitarBoard(self.neck_column)
+        self.guitarboard.grid(row=0, column=0, sticky="n")
+        self.guitarboard.grid_remove()
+        self.bassboard = tab_roll.BassBoard(self.neck_column)
+        self.bassboard.grid(row=1, column=0, sticky="n", pady=(10, 0))
+        self.bassboard.grid_remove()
+        self.fingerboard = tab_roll.Fingerboard(self.neck_column)
+        self.fingerboard.grid(row=2, column=0, sticky="n", pady=(10, 0))
+        self.fingerboard.grid_remove()
         self.heading = ttk.Label(right, text="Pick a song", style="Song.TLabel")
         self.heading.grid(row=0, column=0, sticky="w")
         self.meta = ttk.Label(right, text="", style="Muted.TLabel")
@@ -1729,16 +1854,9 @@ class Finder:
         self.tab_info = ttk.Label(info, text="Songsterr: pick a song.", style="Muted.TLabel", justify="left")
         self.tab_info.grid(row=0, column=0, sticky="w")
         self.tab_tip = Tooltip(self.tab_info)
-        # A fixed-width slot so the Songsterr line on the left does not reflow
-        # every time the Chrome status changes length.
-        self.chrome_slot_frame = ttk.Frame(info, width=280)
-        self.chrome_slot_frame.grid(row=0, column=1, sticky="e", padx=(12, 0))
-        self.chrome_slot_frame.grid_propagate(False)
-        self.chrome_label = ttk.Label(self.chrome_slot_frame, text="", style="Muted.TLabel", anchor="e")
-        self.chrome_label.pack(fill="x")
         info.bind(
             "<Configure>",
-            lambda event: self.tab_info.configure(wraplength=max(240, event.width - self.chrome_slot_frame.winfo_reqwidth() - 24)),
+            lambda event: self.tab_info.configure(wraplength=max(240, event.width - 24)),
         )
         # Line-up arrows just above the chart, so the tab can be nudged one
         # bar at a time without opening the Songsterr menu.
@@ -1776,13 +1894,22 @@ class Finder:
         self.bpm_up.pack(side="left")
         self.bpm_reset = ttk.Button(speed, text="Reset", width=5, command=self.reset_bpm, state="disabled")
         self.bpm_reset.pack(side="left", padx=(6, 0))
+        self.speed_presets: dict[float, ttk.Button] = {}
+        for share in SPEED_PRESETS:
+            button = ttk.Button(
+                speed, text=f"{round(share * 100)}%", style="Small.TButton", width=4, takefocus=False,
+                command=lambda share=share: self.set_speed(share), state="disabled",
+            )
+            button.pack(side="left", padx=(6, 0) if share == SPEED_PRESETS[0] else (2, 0))
+            self.speed_presets[share] = button
         self.bpm_note = ttk.Label(speed, text="", style="Muted.TLabel")
         self.bpm_note.pack(side="left", padx=(6, 0))
         Tooltip(
             speed,
-            f"Playback tempo. Type a BPM and press Enter, or use − and +. The drums keep their pitch. "
+            f"Playback tempo. Type a BPM and press Enter, or use − and +. − and + stop playback so the "
+            f"change is instant; press Play to hear it. The drums keep their pitch. "
             f"The range is {round(MIN_SPEED * 100)}%–{round(MAX_SPEED * 100)}% of the song's tempo. "
-            "Following Songsterr in Chrome needs the original tempo.",
+            "The 90%, 75%, 50% and 25% buttons set a practice speed in one click.",
         )
         self.bpm_entry.bind("<Return>", self.on_bpm_entered)
         self.bpm_entry.bind("<FocusOut>", self.on_bpm_entered)
@@ -1811,8 +1938,10 @@ class Finder:
         self.roll = drum_roll.DrumRoll(right, self.show_roll, self.roll_source, on_change=self.on_roll_switch)
         self.roll.grid(row=4, column=0, sticky="ew", pady=(0, 8))
         self.roll.clock = self.roll_clock
+        self.roll.on_pan = self.move_roll
         self.tab_roll = tab_roll.TabRolls(
-            right, on_change=self.on_tab_roll_switch, on_wheel=self.roll.zoom, on_hear=self.on_hear_changed
+            right, on_change=self.on_tab_roll_switch, on_wheel=self.roll.zoom, on_hear=self.on_hear_changed,
+            on_pan=self.move_roll, board=self.fingerboard, guitar=self.guitarboard, bass=self.bassboard,
         )
         self.tab_roll.grid(row=5, column=0, sticky="ew", pady=(0, 4))
         # The drum roll's frame moves the part lanes too, so they never drift apart.
@@ -1872,8 +2001,13 @@ class Finder:
         self.status.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         outer.bind("<Configure>", lambda event: self.status.configure(wraplength=max(400, event.width - 30)), add="+")
         self.root.bind_all("<MouseWheel>", self.on_wheel, add="+")
+        self.root.bind_all("<Shift-MouseWheel>", self.on_zoom_wheel, add="+")
+        self.root.bind_all("<Control-MouseWheel>", self.on_zoom_wheel, add="+")
+        for widget in (self.saved_list, self.results, self.chart.canvas):
+            widget.bind("<MouseWheel>", self.on_wheel)
+            widget.bind("<Shift-MouseWheel>", self.on_zoom_wheel)
+            widget.bind("<Control-MouseWheel>", self.on_zoom_wheel)
         self.root.after(100, self.poll_covers)
-        self.root.after(30, self.poll_chrome)
         self.root.protocol("WM_DELETE_WINDOW", self.on_quit)
         self.source_files = scan_midi(self.source_folder()) if self.source_folder().is_dir() else []
         self.root.after(SCAN_MS, self.poll_sources)
@@ -1916,6 +2050,11 @@ class Finder:
             self.artist.insert(0, artist)
             self.artist_complete.filling = False
         return title
+
+    def songsterr_search_kind(self) -> str:
+        """The kind of Songsterr tab to list: drums, guitar or bass."""
+        label = self.songsterr_kind.get()
+        return next((kind for text, kind in SONGSTERR_SEARCH_KINDS if text == label), "drums")
 
     def chosen_sites(self) -> list[str]:
         sites = []
@@ -1963,9 +2102,70 @@ class Finder:
             songs = []
         self.catalog = catalog
         self.songs = songs
+        self.fill_song_tree()
+
+    def schedule_song_search(self) -> None:
+        """Rebuild the song list shortly after typing, so each keystroke is not a full redraw."""
+        if self._song_search_job is not None:
+            self.root.after_cancel(self._song_search_job)
+        self._song_search_job = self.root.after(120, self._run_song_search)
+
+    def _run_song_search(self) -> None:
+        self._song_search_job = None
+        self.fill_song_tree()
+
+    def on_song_tree_press(self, event: tk.Event) -> str | None:
+        """A click on ★ / ☆ pins or unpins that artist at the top of the list."""
+        tree = self.saved_list
+        row = tree.identify_row(event.y)
+        if not row.startswith("artist:"):
+            return None
+        bbox = tree.bbox(row)
+        if not bbox:
+            return None
+        # The star sits at the end of the row label, just after the artist's name.
+        text = tree.item(row, "text")
+        if not text.endswith((STAR_ON, STAR_OFF)):
+            return None
+        y = bbox[1] + bbox[3] // 2
+        text_left = next((x for x in range(bbox[0], bbox[0] + 80) if tree.identify_element(x, y) == "text"), None)
+        if text_left is None:
+            return None
+        font = _FONTS[UI_FONT]
+        if event.x < text_left + font.measure(text[:-1]) - 4 or event.x > text_left + font.measure(text) + 6:
+            return None
+        self.toggle_favorite_artist(row)
+        return "break"
+
+    def artist_key_from_iid(self, iid: str) -> str:
+        raw = iid[len("artist:") :]
+        return "" if raw == "other" else raw
+
+    def toggle_favorite_artist(self, iid: str) -> None:
+        key = self.artist_key_from_iid(iid)
+        if key in self.favorite_artists:
+            self.favorite_artists.discard(key)
+        else:
+            self.favorite_artists.add(key)
+        self.settings["favoriteArtists"] = sorted(self.favorite_artists)
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            self.set_status(f"Could not save favorites: {exc}")
+        self.fill_song_tree()
+
+    def fill_song_tree(self) -> None:
+        """Draw artists and songs: favorites first, then A–Z, optionally filtered by the search box."""
         tree = self.saved_list
         children = tree.get_children("")
-        closed = {iid for iid in children if not tree.item(iid, "open")}
+        # Artists start closed. What was opened by hand stays open when the list is drawn again,
+        # but groups a search opened are closed once the search is cleared.
+        was_searching = getattr(self, "_song_tree_searched", False)
+        opened_artists = (
+            set() if was_searching else {iid for iid in children if iid.startswith("artist:") and tree.item(iid, "open")}
+        )
+        self._song_tree_searched = bool(self.song_search.get().strip())
+        opened_lists = {iid for iid in children if iid.startswith("list:") and tree.item(iid, "open")}
         selected = tree.selection()
         if children:
             tree.delete(*children)
@@ -1993,32 +2193,97 @@ class Finder:
             _artist, title = guess_artist_title(path)
             group(source_artist(path, folder, known)).append(("file", title or path.stem, path))
             extra += 1
-        for key in sorted(groups, key=lambda item: names[item].casefold()):
-            parent = tree.insert("", "end", iid=f"artist:{key or 'other'}", text=names[key], open=f"artist:{key or 'other'}" not in closed)
-            entries = sorted(groups[key], key=lambda entry: (entry[0] != "song", entry[1].casefold()))
+
+        query = self.song_search.get().strip().casefold()
+        shown = 0
+
+        def artist_sort(key: str) -> tuple:
+            return (0 if key in self.favorite_artists else 1, names[key].casefold())
+
+        # Named lists come first. A song in a list also stays under its artist.
+        lists: dict[str, list[dict]] = {}
+        for song in self.songs:
+            for name in song.get("lists") or []:
+                if isinstance(name, str) and name.strip():
+                    lists.setdefault(name.strip(), []).append(song)
+        for name in sorted(lists, key=str.casefold):
+            members = sorted(lists[name], key=lambda song: (song["artist"].casefold(), song["title"].casefold()))
+            if query and query not in name.casefold():
+                members = [
+                    song for song in members if query in song["artist"].casefold() or query in song["title"].casefold()
+                ]
+                if not members:
+                    continue
+            list_iid = f"list:{name}"
+            parent = tree.insert(
+                "", "end", iid=list_iid, text=f"{LIST_MARK}  {name}  ({len(members)})",
+                open=True if query else list_iid in opened_lists,
+            )
+            for song in members:
+                song_iid = tree.insert(parent, "end", iid=f"list:{name}:{song['id']}", text=f"{song['artist']}  -  {song['title']}")
+                self.song_by_iid[song_iid] = song
+
+        for key in sorted(groups, key=artist_sort):
+            # Titles A–Z under each artist; a saved song wins a tie with a grey source file of the same name.
+            entries = sorted(groups[key], key=lambda entry: (entry[1].casefold(), entry[0] != "song"))
+            artist_name = names[key]
+            if query:
+                artist_hit = query in artist_name.casefold()
+                if not artist_hit:
+                    entries = [entry for entry in entries if query in entry[1].casefold()]
+                if not entries:
+                    continue
+            iid = f"artist:{key or 'other'}"
+            star = STAR_ON if key in self.favorite_artists else STAR_OFF
+            # While searching, open matches so the song is visible without an extra click.
+            opened = True if query else iid in opened_artists
+            parent = tree.insert("", "end", iid=iid, text=f"{artist_name}  {star}", open=opened)
             titles = [text.casefold() for _kind, text, _item in entries]
             for kind, text, item in entries:
                 if kind == "song":
-                    iid = tree.insert(parent, "end", iid=f"song:{item['id']}", text=text)
-                    self.song_by_iid[iid] = item
-                    self.song_iids[item["id"]] = iid
+                    song_iid = tree.insert(parent, "end", iid=f"song:{item['id']}", text=text)
+                    self.song_by_iid[song_iid] = item
+                    self.song_iids[item["id"]] = song_iid
+                    shown += 1
                     continue
-                iid = "file:" + hashlib.md5(os.path.normcase(str(item)).encode("utf-8")).hexdigest()[:16]
+                file_iid = "file:" + hashlib.md5(os.path.normcase(str(item)).encode("utf-8")).hexdigest()[:16]
                 label = f"{text}  ·  {item.name}" if titles.count(text.casefold()) > 1 else text
-                tree.insert(parent, "end", iid=iid, text=label, tags=("file",))
-                self.file_by_iid[iid] = item
+                tree.insert(parent, "end", iid=file_iid, text=label, tags=("file",))
+                self.file_by_iid[file_iid] = item
+                shown += 1
         tree.tag_configure("file", foreground=MUTED)
         kept = [iid for iid in selected if tree.exists(iid)]
         if kept:
             self._keep_selection = kept[0]
             tree.selection_set(kept[0])
+            tree.see(kept[0])
         more = f"  ·  {extra} new" if extra else ""
-        self.saved_label["text"] = f"Songs  ·  {len(self.songs)} saved{more}"
-        if not self.songs and not extra:
+        if query:
+            self.saved_label["text"] = f"Songs  ·  {shown} match{more}"
+        else:
+            self.saved_label["text"] = f"Songs  ·  {len(self.songs)} saved{more}"
+        if not groups:
             tree.insert("", "end", iid="hint:empty", text="No songs yet.", tags=("hint",))
             tree.insert("", "end", iid="hint:find", text="Use Find online to search", tags=("hint",))
             tree.insert("", "end", iid="hint:sites", text="Songsterr, MIDIfind, or MIDIWORLD.", tags=("hint",))
             tree.tag_configure("hint", foreground=MUTED)
+        elif query and shown == 0:
+            tree.insert("", "end", iid="hint:none", text="No songs match that search.", tags=("hint",))
+            tree.tag_configure("hint", foreground=MUTED)
+
+    def expand_song_artists(self) -> None:
+        """Open every artist group in the song list."""
+        tree = self.saved_list
+        for iid in tree.get_children(""):
+            if iid.startswith("artist:"):
+                tree.item(iid, open=True)
+
+    def collapse_song_artists(self) -> None:
+        """Close every artist group so only the artist names show."""
+        tree = self.saved_list
+        for iid in tree.get_children(""):
+            if iid.startswith("artist:"):
+                tree.item(iid, open=False)
 
     def on_saved(self, _event: object = None) -> None:
         selected = self.saved_list.selection()
@@ -2091,9 +2356,6 @@ class Finder:
         self.stop(drop_audio=True)
         self.pedal.stop_all()
         self.pedal.clear_tracks()
-        self.chrome_played = None
-        self.chrome_mark = None
-        self.chrome_good = None
         session = self.sessions.pop(key, None)
         if session is not None and session["stamp"] == file_stamp(path):
             self.resume_session(session)
@@ -2143,6 +2405,7 @@ class Finder:
         self.loop_start.set("")
         self.loop_bars.set("")
         self._loading = False
+        self.roll_place = None
         self.show_view(resumed=False)
         self.request_songsterr(artist, title)
         return False
@@ -2150,6 +2413,7 @@ class Finder:
     def show_view(self, resumed: bool) -> None:
         """Fill the panel from self.view, for a song just parsed or one coming back."""
         view = self.view
+        self.roll_place = None
         self.heading["text"] = f"{view['artist']} — {view['title']}"
         self.kit_value["text"] = f"RC-10R kit: {view['kit']}"
         self.kit_reason["text"] = view["kit_reason"]
@@ -2487,11 +2751,13 @@ class Finder:
         threading.Thread(target=lookup_songsterr, args=(artist, song), daemon=True).start()
         self.set_busy(True)
         self.set_status(f"Searching {site_text}…")
-        threading.Thread(target=self.search_worker, args=(artist, song, sites), daemon=True).start()
+        threading.Thread(
+            target=self.search_worker, args=(artist, song, sites, self.songsterr_search_kind()), daemon=True
+        ).start()
 
-    def search_worker(self, artist: str, song: str, sites: list[str]) -> None:
+    def search_worker(self, artist: str, song: str, sites: list[str], tab_kind: str = "drums") -> None:
         try:
-            hits, note = search(artist, song, sites)
+            hits, note = search(artist, song, sites, tab_kind)
             error = ""
         except Exception as exc:
             hits, note, error = [], "", str(exc)
@@ -2502,7 +2768,7 @@ class Finder:
         self.hits = hits
         self.results.delete(0, "end")
         for hit in hits:
-            self.results.insert("end", f"  {hit.site}   {hit.title}")
+            self.results.insert("end", f"  {hit.site}   {hit.title}{hit.note}")
         if error:
             self.set_status(error)
             return
@@ -2516,6 +2782,14 @@ class Finder:
         if not selection:
             return
         hit = self.hits[selection[0]]
+        if hit.tab is not None and hit.tab.drum_track is None:
+            messagebox.showwarning(
+                "No drums",
+                f'Songsterr has no drum part for "{hit.title}", so there are no drums to build the MIDI from.\n\n'
+                "Pick a version marked \"with drums\", or try MIDIfind or MIDIWORLD for this song.",
+            )
+            self.set_status("That Songsterr tab has no drums, so there is nothing to build a MIDI from.")
+            return
         what = (
             f'Download the drum tab for "{hit.title}" from Songsterr, turn it into a MIDI, and suggest loop sections?'
             if hit.tab is not None
@@ -2575,10 +2849,6 @@ class Finder:
             self.set_status("Pick a saved song or download a file first.")
             return
         if key == "all":
-            if not self.loop_on.get() and self.chrome_live():
-                self.bridge.send("play")
-                self.set_status("Asked Songsterr in Chrome to play. The drums follow it.")
-                return
             if self.loop_on.get() and self.selection:
                 start, end = self.selection
                 self.start_playback(start, self.span_label(start, end), (start, end))
@@ -2624,6 +2894,7 @@ class Finder:
         start = max(1, min(count, start))
         end = max(start, min(count, end))
         self.selection = (start, end)
+        self.roll_place = None
         self._selecting = True
         self.loop_start.set(str(start))
         self.loop_bars.set(str(end - start + 1))
@@ -2690,6 +2961,7 @@ class Finder:
         if not self.view or self.selection is None:
             return
         self.selection = None
+        self.roll_place = None
         self._selecting = True
         self.loop_start.set("")
         self.loop_bars.set("")
@@ -2749,6 +3021,7 @@ class Finder:
             return
         end = min(count, start + bars - 1)
         self.selection = (start, end)
+        self.roll_place = None
         self._selecting = True
         self.loop_start.set(str(start))
         self.loop_bars.set(str(end - start + 1))
@@ -2989,9 +3262,7 @@ class Finder:
     def start_failed(self) -> None:
         self.pending_start = None
         self.pending_hold = False
-        self.pending_follow = False
         self.pending_pedal = False
-        self.follow_retry_at = time.time() + 3
 
     def finish_start(self) -> None:
         pending = self.pending_start
@@ -3024,10 +3295,6 @@ class Finder:
             "speed": self.speed(),
             "with": self.hear_with,
         }
-        if self.pending_follow:
-            self.pending_follow = False
-            self.playing["follow"] = True
-            self.playing["synced_mark"] = self.chrome_mark
         pedal = self.pending_pedal and self.pedal.state != "idle"
         self.pending_pedal = False
         if pedal:
@@ -3367,10 +3634,13 @@ class Finder:
         if position is None:
             if self.playing:
                 position = self.playhead_ms()
+            elif self.roll_place is not None:
+                position = self.roll_place
             elif self.selection:
                 position = view["bar_ms"][self.selection[0] - 1]
             else:
                 position = view["bar_ms"][0]
+            position = min(view["bar_ms"][-1], max(view["bar_ms"][0], float(position)))
         roll.show(position)
         self.update_tab_roll(position)
 
@@ -3386,6 +3656,54 @@ class Finder:
         self.update_hear_label()
         roll.show(position)
 
+    def move_roll(self, delta_ms: float) -> None:
+        """Slide the drum roll and the part lanes by delta_ms. Playback follows when it is running."""
+        view = self.view
+        if view is None or len(view["bar_ms"]) < 2 or not delta_ms:
+            return
+        if self.playing and self.playing.get("pedal"):
+            return
+        bar_ms = view["bar_ms"]
+        if self.playing:
+            position = self.playhead_ms()
+        elif self.roll_place is not None:
+            position = self.roll_place
+        elif self.selection:
+            position = bar_ms[self.selection[0] - 1]
+        else:
+            position = bar_ms[0]
+        loop = self.playing.get("loop") if self.playing else None
+        low, high = (loop[0], loop[1]) if loop else (bar_ms[0], bar_ms[-1])
+        position = min(high, max(low, float(position) + delta_ms))
+        if high - low > 1:
+            position = min(high - 1, max(low, position))
+        if self.playing:
+            self.seek_playback(position)
+            return
+        self.roll_place = position
+        self.roll.show(position)
+        self.tab_roll.show(position)
+
+    def seek_playback(self, position: float) -> None:
+        """Jump playback to a song time, staying paused when it was paused."""
+        state = self.playing
+        view = self.view
+        if not state or view is None:
+            return
+        try:
+            play_at(self.audio_ms(position, state))
+            if state.get("paused"):
+                pause_preview()
+        except Exception as exc:
+            self.set_status(f"Playback failed: {exc}")
+            return
+        state["anchor_ms"] = float(position)
+        state["origin"] = time.perf_counter()
+        self.roll.show(position)
+        self.tab_roll.show(position)
+        word = "Paused" if state.get("paused") else ("Looping" if state.get("loop") else "Playing")
+        self.show_at(position, word, state["label"] + state.get("with", ""))
+
     def update_tab_part(self) -> None:
         """Fill each lane that is showing."""
         for kind in self.tab_roll.shown_kinds():
@@ -3398,8 +3716,10 @@ class Finder:
         mine = [track for track in view["kept"] if track.kind == kind]
         parts = sorted((part for part in tab.parts if part.kind == part_kind), key=lambda part: -part.views) if tab else []
         names = [part.name for part in parts]
-        entries = [(("midi", index), f"MIDI · {track.name}") for index, track in enumerate(mine)]
-        entries += [(part.index, part.name if names.count(part.name) == 1 else f"{part.name} ({part.index})") for part in parts]
+        midi_entries = [(("midi", index), f"MIDI · {track.name}") for index, track in enumerate(mine)]
+        tab_entries = [(part.index, part.name if names.count(part.name) == 1 else f"{part.name} ({part.index})") for part in parts]
+        # Guitar and bass open on the Songsterr tab. The MIDI track stays in the list.
+        entries = tab_entries + midi_entries if kind in ("guitar", "bass") else midi_entries + tab_entries
         notes = None
         track = None
         message = ""
@@ -3449,14 +3769,21 @@ class Finder:
         mapped = tab_roll.map_notes(notes, view["bar_ms"], view["tab_shift"], view["tab_half"])
         if not mapped:
             message = "Songsterr's part has no notes that land on this song's bars."
+        # The part's own markers name its sections; a part with none borrows the song's.
+        song_sections = (
+            [(index, songsterr.clean_marker(bar["marker"])) for index, bar in enumerate(tab.bars) if bar.get("marker")]
+            if tab else []
+        )
+        marks = tab_roll.map_marks(notes, view["bar_ms"], view["tab_shift"], view["tab_half"], song_sections)
         if kind == "vocal":
             lane.set_melody(
                 string_synth.from_tab(mapped, notes.tuning, "vocal"), message=message,
-                shift=view["tab_shift"], half=view["tab_half"],
+                shift=view["tab_shift"], half=view["tab_half"], marks=marks,
             )
             return
         lane.set_part(
-            mapped, notes.strings, notes.tuning, message=message, shift=view["tab_shift"], half=view["tab_half"]
+            mapped, notes.strings, notes.tuning, message=message, shift=view["tab_shift"], half=view["tab_half"],
+            marks=marks,
         )
 
     def fetch_tab_part(self, tab: songsterr.Tab, index: int) -> None:
@@ -3575,10 +3902,6 @@ class Finder:
 
     def toggle_play(self) -> None:
         """Play, pause or resume. Space and the Play button between the line-up arrows both come here."""
-        if self.chrome_live() and not self.loop_on.get():
-            state, _age = self.bridge.latest()
-            self.bridge.send("pause" if state and state.get("playing") else "play")
-            return
         if self.preparing:
             return
         if self.playing and self.playing.get("paused"):
@@ -3610,7 +3933,7 @@ class Finder:
         ready = bool(self.view) and base is not None
         speed = self.speed()
         state = "normal" if ready else "disabled"
-        for widget in (self.bpm_down, self.bpm_up, self.bpm_entry):
+        for widget in (self.bpm_down, self.bpm_up, self.bpm_entry, *self.speed_presets.values()):
             widget.configure(state=state)
         self.bpm_reset.configure(state="normal" if ready and abs(speed - 1.0) > 0.001 else "disabled")
         if not ready:
@@ -3621,24 +3944,23 @@ class Finder:
             self.bpm_text.set(str(round(base * speed)))
         self.bpm_note["text"] = "" if abs(speed - 1.0) <= 0.001 else f"{round(speed * 100)}%"
 
-    def rebuild_audio(self) -> tuple[tuple | None, bool, bool]:
-        """Work out how to carry on after the audio has to be built again: (resume, was playing, following Chrome).
+    def rebuild_audio(self) -> tuple[tuple | None, bool]:
+        """Work out how to carry on after the audio has to be built again: (resume, was playing).
 
         resume is (song ms, label, loop, held paused), or None when there is nothing to carry on.
         """
         state = self.playing
         resume = None
-        following = bool(state and state.get("follow")) or self.pending_follow
-        if state and not state.get("pedal") and not following:
+        if state and not state.get("pedal"):
             resume = (self.playhead_ms(), state["label"], state.get("loop"), bool(state.get("paused")))
         was_playing = bool(state)
         if state is None and self.preparing:
             # Still building the audio the old way: build it again the new way.
             was_playing = True
-            if self.pending_start is not None and not self.pending_pedal and not following:
+            if self.pending_start is not None and not self.pending_pedal:
                 start, label, loop = self.pending_start
                 resume = (start, label, loop, False)
-        return resume, was_playing, following
+        return resume, was_playing
 
     # Hearing the guitar and bass
 
@@ -3745,10 +4067,7 @@ class Finder:
         in_use = self.render_hear if self.preparing else self.rendered_hear
         if self.hear_key() == in_use:
             return
-        resume, was_playing, following = self.rebuild_audio()
-        if following:
-            self.set_status("Songsterr in Chrome is the sound while it is followed. The guitar, bass and vocal play when you play here.")
-            return
+        resume, was_playing = self.rebuild_audio()
         if resume is None:
             return
         view["generation"] = view.get("generation", 1) + 1
@@ -3760,8 +4079,13 @@ class Finder:
         self.pending_hold = held
         self.ensure_rendered()
 
-    def set_speed(self, speed: float) -> None:
-        """Change the playback speed. Playing carries on from the same place at the new tempo."""
+    def set_speed(self, speed: float, *, resume: bool = True) -> None:
+        """Change the playback speed.
+
+        When resume is True (typed BPM or Reset), playing carries on from the same place
+        at the new tempo after the audio is built again. When False (− / +), playback
+        stops and the number updates immediately; press Play to hear the new tempo.
+        """
         view = self.view
         if not view:
             return
@@ -3769,7 +4093,15 @@ class Finder:
         if abs(speed - self.speed()) < 0.0005:
             self.refresh_speed()
             return
-        resume, was_playing, following = self.rebuild_audio()
+        hold_at: float | None = None
+        resume_info = None
+        was_playing = bool(self.playing) or bool(self.preparing)
+        if resume:
+            resume_info, was_playing = self.rebuild_audio()
+        elif self.playing and not self.playing.get("pedal"):
+            hold_at = self.playhead_ms()
+        elif self.preparing and self.pending_start is not None and not self.pending_pedal:
+            hold_at = float(self.pending_start[0])
         view["speed"] = speed
         # The drum audio is rendered at the speed, so the old file is out of date.
         view["generation"] = view.get("generation", 1) + 1
@@ -3781,16 +4113,24 @@ class Finder:
         self.refresh_transport()
         self.update_pedal_display()
         base = self.base_bpm()
-        self.set_status(f"Playback tempo {round(base * speed)} BPM ({round(speed * 100)}%)." if base else "Playback speed changed.")
-        if resume is not None:
-            position, label, loop, held = resume
+        tempo = f"Playback tempo {round(base * speed)} BPM ({round(speed * 100)}%)." if base else "Playback speed changed."
+        if resume and resume_info is not None:
+            position, label, loop, held = resume_info
             self.pending_start = (position, label, loop)
             self.pending_hold = held
             self.ensure_rendered()
-        elif was_playing and following:
-            self.set_status("Stopped following Songsterr. It needs the song's own tempo, so press Reset on the BPM to play along.")
-        elif was_playing:
+            self.set_status(tempo)
+        elif resume and was_playing:
             self.set_status("Stopped. The pedal rehearsal restarts at the new tempo when you press Start.")
+        else:
+            if hold_at is not None and len(view["bar_ms"]) > 1:
+                self.update_roll(hold_at)
+                index = bar_index(view["bar_ms"], hold_at)
+                start = view["bar_ms"][index]
+                end = view["bar_ms"][index + 1]
+                fraction = (hold_at - start) / (end - start) if end > start else 0
+                self.chart.show_playhead(index, fraction)
+            self.set_status(tempo + (" Press Play to hear it." if was_playing or hold_at is not None else ""))
 
     def on_bpm_entered(self, _event: tk.Event | None = None) -> None:
         base = self.base_bpm()
@@ -3812,19 +4152,16 @@ class Finder:
         self.refresh_speed()
 
     def nudge_bpm(self, step: int) -> None:
+        """Step the tempo by one BPM. Stops playback so − / + stay responsive; press Play to hear it."""
         base = self.base_bpm()
         if not self.view or not base:
             return
-        self.set_speed((round(base * self.speed()) + step) / base)
+        self.set_speed((round(base * self.speed()) + step) / base, resume=False)
 
     def reset_bpm(self) -> None:
         self.set_speed(1.0)
 
     def on_pause_button(self) -> None:
-        if self.chrome_live() and self.playing and self.playing.get("follow"):
-            state, _age = self.bridge.latest()
-            self.bridge.send("pause" if state and state.get("playing") else "play")
-            return
         if self.playing and self.playing.get("paused"):
             self.resume_playback()
         elif self.playing:
@@ -3861,233 +4198,8 @@ class Finder:
         self.refresh_transport()
 
     def on_stop(self) -> None:
-        if self.playing and self.playing.get("follow") and self.chrome_live():
-            self.bridge.send("pause")
-            # Chrome still reports playing until the pause reaches the page.
-            self.follow_retry_at = time.time() + 1.0
         self.stop()
         self.set_status("Stopped.")
-
-    # Songsterr in Chrome
-
-    def chrome_state(self) -> tuple[dict | None, str]:
-        """The page state when it is fresh and shows this song, else None and why.
-
-        Brief dropouts (a late heartbeat or a missing cursor) keep the last good
-        reading for half a second so the status line does not flicker.
-        """
-        if self.bridge.error:
-            return None, self.bridge.error
-        state, age = self.bridge.latest()
-        if state is None:
-            return None, "Chrome: not connected (Songsterr › Set up Chrome…)"
-        if age > 2.0:
-            return None, "Chrome: stopped answering"
-        if self.tab is None:
-            return None, "Chrome: connected, waiting for the tab"
-        if state.get("songId") != self.tab.song_id:
-            title = str(state.get("title") or "another song").split(" Tab")[0].split(" Drum")[0]
-            return None, f"Chrome: showing {title}"
-        try:
-            state["measure"] = None if state.get("measure") is None else int(state["measure"])
-            state["speed"] = int(state.get("speed") or 100)
-        except (TypeError, ValueError):
-            state["measure"] = None
-        if state.get("measure") is None:
-            now = time.perf_counter()
-            if self.chrome_good and now - self.chrome_good_at < 0.5:
-                return self.chrome_good, ""
-            return None, "Chrome: cursor not visible yet"
-        self.chrome_good = state
-        self.chrome_good_at = time.perf_counter()
-        return state, ""
-
-    def chrome_live(self) -> bool:
-        # A changed playback tempo cannot follow Songsterr, so Play then plays here instead.
-        return bool(self.follow_chrome.get() and self.view and abs(self.speed() - 1.0) < 0.001 and self.chrome_state()[0] is not None)
-
-    def on_follow_toggle(self) -> None:
-        if not self.follow_chrome.get() and self.playing and self.playing.get("follow"):
-            self.playing["follow"] = False
-        self.chrome_played = None
-        self.chrome_mark = None
-        self.chrome_good = None
-        self.chrome_want = ""
-        self.show_chrome_text("" if not self.follow_chrome.get() else self.chrome_text)
-
-    def chrome_target(self, state: dict) -> tuple[float, int, int] | None:
-        """Where the MIDI should be now: (ms, tab bar played, MIDI bar).
-
-        Progress inside a bar is wall-clock time from the last bar mark, not the
-        on-screen cursor. Songsterr's playhead pixels are not a steady musical
-        clock. When a bar is confirmed late, markFraction says how far in it
-        already was, so that bar does not start from beat 1 behind Songsterr.
-        """
-        tab, view = self.tab, self.view
-        source = int(state["measure"]) + 1
-        played = [index for index, bar in enumerate(tab.bars, start=1) if bar.get("source") == source]
-        if not played:
-            return None
-        mark = (state.get("measure"), state.get("markAt"))
-        if mark != self.chrome_mark or self.chrome_played not in played:
-            last = self.chrome_played
-            ahead = [index for index in played if last is not None and index >= last]
-            self.chrome_played = ahead[0] if ahead else played[0]
-            self.chrome_mark = mark
-        bar = self.chrome_played
-        half = view["tab_half"]
-        if half:
-            midi_bar = (bar - 1) // 2 + 1 + view["tab_shift"]
-            inner = ((bar - 1) % 2) / 2
-            share = 0.5
-        else:
-            midi_bar = bar + view["tab_shift"]
-            inner = 0.0
-            share = 1.0
-        bar_ms = view["bar_ms"]
-        if not 1 <= midi_bar < len(bar_ms):
-            return None
-        length = bar_ms[midi_bar] - bar_ms[midi_bar - 1]
-        elapsed = time.time() * 1000 - float(state.get("markAt") or 0)
-        if not state.get("playing"):
-            elapsed = 0.0
-        elapsed = max(0.0, min(elapsed, length * share * 1.5))
-        start = min(1.0, max(0.0, float(state.get("markFraction") or 0.0)))
-        target = bar_ms[midi_bar - 1] + (inner + start * share) * length + elapsed
-        return min(target, bar_ms[-1] - 1), bar, midi_bar
-
-    def poll_chrome(self) -> None:
-        self.root.after(40, self.poll_chrome)
-        state, why = self.chrome_state()
-        following = bool(self.playing and self.playing.get("follow"))
-        if not self.follow_chrome.get():
-            self.show_chrome_text("")
-            return
-        if not self.view:
-            self.show_chrome_text(why, hold=0.2)
-            return
-        if state is None:
-            # Keep the last live line briefly when Chrome hiccups.
-            recent = self.chrome_good and time.perf_counter() - self.chrome_good_at < 0.6
-            same_tab = self.tab is not None and recent and self.chrome_good.get("songId") == self.tab.song_id
-            if same_tab and why.startswith("Chrome: stopped"):
-                state = self.chrome_good
-            else:
-                self.show_chrome_text(why, hold=0.35)
-                return
-        if self.pending_pedal or (self.playing and self.playing.get("pedal")):
-            self.show_chrome_text("Chrome: paused for the pedal rehearsal", hold=0.15)
-            return
-        if abs(self.speed() - 1.0) >= 0.001:
-            self.show_chrome_text("Chrome: not following · press Reset on the BPM to play along", hold=0.25)
-            if following and not self.playing.get("paused"):
-                self.pause_playback()
-            return
-        found = self.chrome_target(state)
-        speed = int(state.get("speed") or 100)
-        slow = f" · {speed}%" if speed != 100 else ""
-        if found is None:
-            self.show_chrome_text(f"Chrome: tab bar {int(state['measure']) + 1} is outside this MIDI" + slow, hold=0.25)
-            if following and not self.playing.get("paused"):
-                self.pause_playback()
-            return
-        target, tab_bar, midi_bar = found
-        word = "playing" if state.get("playing") else "paused"
-        if state.get("playing") and speed != 100:
-            # The preview always plays at full speed, so it cannot follow a slowed tab.
-            # Only one message per poll: two different ones would keep replacing each other.
-            self.show_chrome_text(f"Chrome: tab at {speed}% · set Songsterr to 100% to play along", hold=0.25)
-            if following and not self.playing.get("paused"):
-                self.pause_playback()
-            return
-        # Same width family of messages so the right-hand text does not dance.
-        self.show_chrome_text(f"Chrome: {word} · bar {tab_bar} → {midi_bar}{slow}", hold=0.12)
-        if not state.get("playing"):
-            if following and not self.playing.get("paused"):
-                self.pause_playback()
-            return
-        if self.preparing or self.pending_start is not None or time.time() < self.follow_retry_at:
-            return
-        if not following and target >= self.view["bar_ms"][-1] - 50:
-            return
-        if not following:
-            if self.playing:
-                self.stop()
-            self.pending_follow = True
-            self.pending_start = (int(target), "with Songsterr", None)
-            self.ensure_rendered()
-            return
-        drift = self.playhead_ms() - target
-        new_bar = self.playing.get("synced_mark") != self.chrome_mark
-        self.playing["synced_mark"] = self.chrome_mark
-        if self.playing.get("paused") or abs(drift) > 300 or (new_bar and abs(drift) > 30):
-            self.follow_seek(target)
-
-    def follow_seek(self, target: float) -> None:
-        state = self.playing
-        if not state or not self.view:
-            return
-        try:
-            play_at(self.audio_ms(target, state))
-        except Exception as exc:
-            self.stop()
-            self.set_status(f"Playback failed: {exc}")
-            return
-        was_paused = state.get("paused")
-        state["anchor_ms"] = float(target)
-        state["origin"] = time.perf_counter()
-        state["paused"] = False
-        if was_paused:
-            self.cancel_tick()
-            self.tick_playhead()
-            self.refresh_transport()
-
-    def show_chrome_text(self, text: str, hold: float = 0.0) -> None:
-        """Update the Chrome line. hold keeps a previous message until the new one sticks."""
-        now = time.perf_counter()
-        if text == self.chrome_text:
-            self.chrome_want = text
-            self.chrome_want_at = now
-            return
-        if text != self.chrome_want:
-            self.chrome_want = text
-            self.chrome_want_at = now
-            if hold > 0 and self.chrome_text:
-                return
-        elif hold > 0 and now - self.chrome_want_at < hold and self.chrome_text:
-            return
-        self.chrome_text = text
-        self.chrome_label["text"] = text
-        width = max(12, len(text) + 2)
-        if width > self.chrome_slot:
-            self.chrome_slot = width
-            self.chrome_slot_frame.configure(width=max(280, self.chrome_slot * 7))
-
-    def chrome_setup(self) -> None:
-        folder = BUNDLE / "chrome-extension"
-        if FROZEN:
-            # Chrome needs a folder that stays put, so keep a copy outside the app.
-            folder = LOCAL_DATA / "chrome-extension"
-            try:
-                shutil.copytree(BUNDLE / "chrome-extension", folder, dirs_exist_ok=True)
-            except OSError as error:
-                messagebox.showerror("Play along with Songsterr", f"Could not prepare the Chrome helper:\n{error}", parent=self.root)
-                return
-        steps = (
-            "Load the small helper into Chrome once:\n\n"
-            "1. In Chrome, open chrome://extensions\n"
-            "2. Turn on Developer mode (top right).\n"
-            "3. Click Load unpacked and choose this folder:\n"
-            f"    {folder}\n\n"
-            "Then open the song's drum, guitar or bass tab from the Songsterr menu and press play there, "
-            "or press Play here. The drums follow Songsterr's cursor bar by bar, whichever part is open. "
-            "The line-up (Songsterr menu) decides which MIDI bar matches each tab bar.\n\n"
-            "The helper only talks to this computer (127.0.0.1). Keep the Chrome window at least partly visible, "
-            "because Chrome slows hidden tabs.\n\n"
-            "Open the folder now?"
-        )
-        if messagebox.askyesno("Play along with Songsterr", steps, parent=self.root):
-            subprocess.Popen(["explorer", str(folder)])
 
     def request_songsterr(self, artist: str, title: str) -> None:
         if not title.strip() and not artist.strip():
@@ -4467,8 +4579,10 @@ class Finder:
         self.refresh_tab_panel()
 
     def build_menus(self) -> None:
+        self._menus: list[tk.Menu] = []
+
         def make() -> tk.Menu:
-            return tk.Menu(
+            menu = tk.Menu(
                 self.root,
                 tearoff=False,
                 bg=FIELD,
@@ -4481,6 +4595,8 @@ class Finder:
                 bd=1,
                 font=UI_FONT,
             )
+            self._menus.append(menu)
+            return menu
 
         self.entries: dict[str, MenuEntry] = {}
 
@@ -4538,6 +4654,12 @@ class Finder:
         add(view, "bigger", "Bigger text", lambda: self.step_text_scale(10))
         add(view, "smaller", "Smaller text", lambda: self.step_text_scale(-10))
         add(view, "normal", "Normal text size", lambda: self.step_text_scale(0))
+        view.add_separator()
+        view.add_command(label="Color scheme", state="disabled")
+        for name in ("Ink", "Dusk", "Paper"):
+            view.add_radiobutton(label=name, variable=self.theme_var, value=name, command=self.on_theme)
+        view.add_separator()
+        add(view, "colors", "Customize colors…", self.customize_colors)
 
         tab = self.songsterr_menu = make()
         for kind in songsterr.PART_KINDS:
@@ -4557,9 +4679,6 @@ class Finder:
         self.match_tempo_button = add(tab, "match", "Match Songsterr tempo…", self.on_match_tempo)
         self.tab_drums_button = add(tab, "tab_drums", "Use Songsterr's drums for the whole song…", self.on_use_tab_drums)
         self.tab_parts_button = add(tab, "tab_parts_add", "Add Songsterr's guitar, bass and vocal to this MIDI…", self.on_add_tab_parts)
-        tab.add_separator()
-        tab.add_checkbutton(label="Play along with Songsterr in Chrome", variable=self.follow_chrome, command=self.on_follow_toggle)
-        add(tab, "chrome_setup", "Set up Chrome…", self.chrome_setup)
 
         self.help_menu = make()
         add(self.help_menu, "tips", "Chart and keyboard tips", self.show_tips)
@@ -4624,27 +4743,280 @@ class Finder:
             self.root.after_cancel(self._scale_job)
         self._scale_job = self.root.after(150, lambda: self.chart.set_scale(scale))
 
+    def on_theme(self) -> None:
+        """Switch the color scheme and redraw what is already on screen."""
+        self.apply_scheme()
+
+    def apply_scheme(self) -> None:
+        """Paint the chosen scheme, including any colors saved for it."""
+        if not hasattr(self, "body"):
+            return
+        name = install_theme(self.theme_var.get(), theme.saved_overrides(self.settings, self.theme_var.get()))
+        self.theme_name = name
+        self.theme_var.set(name)
+        self.settings["theme"] = name
+        apply_theme(self.root)
+        applied = self._applied_scale if self._applied_scale is not None else int(self.text_scale.get())
+        scale_fonts(self.root, applied / 100)
+        dark_titlebar(self.root, page_is_dark())
+        self.recolor()
+        refresh = getattr(self, "_refresh_colors", None)
+        if refresh:
+            refresh()
+
+    def recolor(self) -> None:
+        """Repaint widgets that were given a color when they were created."""
+        self.root.configure(bg=INK)
+        self.body.configure(bg=LINE)
+        self.right_area.canvas.configure(bg=INK)
+        self.neck_dock.canvas.configure(bg=INK)
+        self.cover_holder.configure(bg=FIELD, highlightbackground=LINE)
+        self.cover_label.configure(bg=FIELD, fg=MUTED)
+        for menu in self._menus:
+            menu.configure(
+                bg=FIELD, fg=TEXT, activebackground=ACCENT, activeforeground=ACCENT_INK,
+                disabledforeground=DISABLED_TEXT, selectcolor=TEXT,
+            )
+        self.chart.canvas.configure(bg=preview_ui.CHART_BG)
+        if self.chart._hits:
+            drawn = self.chart
+            drawn.draw(
+                drawn._hits, drawn._divisions, drawn._parts, drawn._lanes,
+                drawn._crashes, drawn._meters, drawn._times,
+            )
+        self.roll.canvas.configure(bg=drum_roll.CHART_BG)
+        self.roll._dirty = True
+        self.roll.redraw()
+        for lane in self.tab_roll.lanes.values():
+            lane.canvas.configure(bg=tab_roll.CHART_BG)
+            lane._dirty = True
+            lane.redraw()
+        self.fingerboard.canvas.configure(bg=tab_roll.CHART_BG)
+        self.fingerboard.reset()
+        self.guitarboard.canvas.configure(bg=tab_roll.CHART_BG)
+        self.guitarboard.reset()
+        self.bassboard.canvas.configure(bg=tab_roll.CHART_BG)
+        self.bassboard.reset()
+        self.tab_roll.sync_board()
+
+    def customize_colors(self) -> None:
+        """A dialog of the colors that can be changed for the current scheme."""
+        existing = getattr(self, "_color_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    return
+            except tk.TclError:
+                pass
+        dialog = tk.Toplevel(self.root)
+        self._color_dialog = dialog
+        dialog.title("Customize colors")
+        dialog.configure(bg=INK)
+        dialog.transient(self.root)
+        dialog.resizable(False, True)
+        dialog.minsize(420, 360)
+        dark_titlebar(dialog, page_is_dark())
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        ttk.Label(frame, text="Customize colors", style="Song.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            frame,
+            text="Saved for this scheme. Pick a swatch to change it.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 10))
+
+        canvas = tk.Canvas(frame, bg=INK, highlightthickness=0, width=400, height=420, bd=0)
+        bar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar")
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.grid(row=2, column=0, sticky="nsew")
+        bar.grid(row=2, column=1, sticky="ns")
+        inner = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, window=inner, anchor="nw")
+        inner.columnconfigure(0, weight=1)
+
+        swatches: dict[str, tk.Label] = {}
+
+        def paint(slot: str) -> None:
+            color = theme.slot_value(slot)
+            ink = "#14110e" if drum_roll.luminance(color) > 0.55 else "#f7f4ee"
+            swatches[slot].configure(bg=color, fg=ink, text=color)
+
+        def refresh() -> None:
+            try:
+                if not dialog.winfo_exists():
+                    self._refresh_colors = None
+                    return
+            except tk.TclError:
+                self._refresh_colors = None
+                return
+            dialog.configure(bg=INK)
+            canvas.configure(bg=INK)
+            dark_titlebar(dialog, page_is_dark())
+            for slot in swatches:
+                paint(slot)
+
+        self._refresh_colors = refresh
+
+        def choose(slot: str, label: str) -> None:
+            _rgb, picked = colorchooser.askcolor(color=theme.slot_value(slot), parent=dialog, title=label)
+            if not picked:
+                return
+            self.set_scheme_color(slot, picked)
+
+        row = 0
+        for group, slots in theme.SLOTS:
+            ttk.Label(inner, text=group, style="Section.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 2))
+            row += 1
+            for slot, label, _bucket, _attr in slots:
+                ttk.Label(inner, text=label).grid(row=row, column=0, sticky="w", padx=(8, 12), pady=2)
+                swatch = tk.Label(inner, text="", width=10, font=SMALL_FONT, cursor="hand2", relief="flat")
+                swatch.grid(row=row, column=1, sticky="e", pady=2)
+                swatch.bind("<Button-1>", lambda _event, slot=slot, label=label: choose(slot, label))
+                swatches[slot] = swatch
+                paint(slot)
+                row += 1
+
+        def fit(_event: tk.Event | None = None) -> None:
+            region = canvas.bbox("all")
+            if region:
+                canvas.configure(scrollregion=region)
+            width = canvas.winfo_width()
+            canvas.itemconfigure(window, width=width if width > 20 else 400)
+
+        inner.bind("<Configure>", fit)
+        canvas.bind("<Configure>", fit)
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Reset this scheme", command=self.reset_scheme_colors).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="left")
+
+        def forget(event: tk.Event) -> None:
+            if event.widget is not dialog:
+                return
+            if getattr(self, "_refresh_colors", None) is refresh:
+                self._refresh_colors = None
+
+        def wheel(event: tk.Event) -> str:
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return "break"
+
+        def bind_wheel(widget: tk.Misc) -> None:
+            widget.bind("<MouseWheel>", wheel)
+            for child in widget.winfo_children():
+                bind_wheel(child)
+
+        bind_wheel(dialog)
+        dialog.bind("<Destroy>", forget)
+        dialog.update_idletasks()
+        fit()
+
+    def set_scheme_color(self, slot: str, value: str) -> None:
+        """Remember one color for the current scheme and repaint."""
+        chosen = theme.normalize_hex(value)
+        if chosen is None or slot not in theme.SLOT_INDEX:
+            return
+        stored = self.settings.get("colorOverrides")
+        if not isinstance(stored, dict):
+            stored = {}
+            self.settings["colorOverrides"] = stored
+        current = stored.get(self.theme_name)
+        if not isinstance(current, dict):
+            current = {}
+            stored[self.theme_name] = current
+        if chosen == theme.base_color(self.theme_name, slot).lower():
+            current.pop(slot, None)
+            if not current:
+                stored.pop(self.theme_name, None)
+        else:
+            current[slot] = chosen
+        self.apply_scheme()
+
+    def reset_scheme_colors(self) -> None:
+        """Drop the saved colors for the current scheme and use its own again."""
+        stored = self.settings.get("colorOverrides")
+        if isinstance(stored, dict):
+            stored.pop(self.theme_name, None)
+        self.apply_scheme()
+
     def step_text_scale(self, step: int) -> None:
         low, high = TEXT_SCALES
         value = 100 if step == 0 else max(low, min(high, self.text_scale.get() + step))
         self.text_scale.set(value)
         self.on_text_scale()
 
-    def on_wheel(self, event: tk.Event) -> None:
-        if event.state & 0x0004:
-            return
-        widget = self.root.winfo_containing(event.x_root, event.y_root)
+    def on_wheel(self, event: tk.Event):
+        """The wheel moves the page up and down. Shift or Ctrl zooms instead."""
+        return self._wheel(self._under_pointer(event), event.delta, bool(event.state & 0x0005))
+
+    def on_zoom_wheel(self, event: tk.Event):
+        """Shift+wheel or Ctrl+wheel zooms in toward the pointer, and out the other way."""
+        return self._wheel(self._under_pointer(event), event.delta, True)
+
+    def _wheel(self, widget: tk.Misc | None, delta: int, shift: bool):
+        """Scroll the page, or zoom when shift is held. 'break' when this handled the wheel."""
+        if shift:
+            if not self.right_area.contains(widget):
+                return
+            direction = 1 if delta > 0 else -1
+            # Over a roll, zooming in shows less time. Over the chart, the bars get bigger.
+            if self._inside(widget, self.roll) or self._inside(widget, self.tab_roll) or self._inside(widget, self.fingerboard) or self._inside(widget, self.guitarboard) or self._inside(widget, self.bassboard):
+                self.roll.zoom(-direction)
+            else:
+                self.on_zoom(direction)
+            return "break"
+        if self._inside(widget, self.neck_dock):
+            self.neck_dock.scroll(-1 if delta > 0 else 1)
+            return "break"
         if self.right_area.contains(widget):
-            self.right_area.scroll(-1 if event.delta > 0 else 1)
+            self.right_area.scroll(-1 if delta > 0 else 1)
+            return "break"
+
+    def _under_pointer(self, event: tk.Event):
+        try:
+            return self.root.winfo_containing(event.x_root, event.y_root)
+        except tk.TclError:
+            return None
+
+    def _inside(self, widget: tk.Misc | None, ancestor: tk.Misc) -> bool:
+        return widget is not None and str(widget).startswith(str(ancestor))
 
     def show_tips(self) -> None:
         messagebox.showinfo(
             "Chart and keyboard tips",
             "Chart\n"
-            "• On the bars or the section names above them: click to pick a bar, drag to select bars, right-drag to add silent bars.\n"
+            "• Click a bar to select it. Shift+drag selects a range. Drag the chart sideways to move along it.\n"
             "• Play or Space starts from the selected bar. Double-click a bar to play from it.\n"
-            "• Below the bars: click to clear the selection, drag to pan.\n"
-            "• Mouse wheel over the chart pans left and right. Shift + wheel zooms at the pointer.\n\n"
+            "• Below the bars: click to clear the selection. Right-drag adds silent bars.\n"
+            "• The mouse wheel scrolls the page up and down. Shift + wheel zooms in; the other way zooms out.\n"
+            "• Drag a drum roll or a guitar, bass or vocal lane sideways to move through the song.\n"
+            "• Fretboard on a guitar or bass lane shows that neck. It stays hidden until the button "
+            "is on. A single note is marked with its fret. A chord is marked with finger numbers, "
+            "the 1st finger on the lowest fret, and the chord's name. Notes that sit on one fret, "
+            "such as a drop-tuning power chord, are a 1st-finger barre. A string turns the part's "
+            "color while it is sounding and stays grey the rest of the time. The notes at the nut are the "
+            "open strings from the tab, so another tuning is labeled the same way as the lane. "
+            "Cello on that lane switches its picture to the cello neck. Guitar on a vocal lane "
+            "rewrites that melody as guitar tab, in standard tuning, and shows it on the guitar "
+            "fretboard. Hearing stays the vocal. The necks stay on screen "
+            "while the page scrolls. The wheel over a neck moves it when it is taller than the window.\n"
+            "• Cello on a guitar, bass or vocal lane rewrites that part on the four cello strings, "
+            "in 1st through 4th position. The fingers sit a half step apart: on the A string, "
+            "1st position is B, C, C# and D, with one step below the 1st finger and one step "
+            "above the 4th (shown as 4+). On the A string, 2nd position starts on C#, 3rd on D, and "
+            "4th on E, the note your 1st finger plays when the thumb meets the heel. The note name "
+            "and finger are what you play, and 2nd, 3rd or 4th is written above the note. The "
+            "fingerboard shows the neck through 4th position, and the chart narrows to make room "
+            "for it. The body begins where it does on a cello, partway through 4th position, around "
+            "F#. That is the landmark for the position. The 4th finger, G, is already over the body. "
+            "An open dot shows the next fingering. When that note is in a new position, it says so: "
+            "to 1st, to 2nd, to 3rd, or to 4th. "
+            "It says when the part was shifted "
+            "by octaves to fit. The octave box can put it back as written, or one or two octaves "
+            "either way. That changes the fingering on screen, not the part you hear.\n\n"
             "Keys\n"
             "• Space plays and pauses.\n"
             "• Left and Right move the loop; Shift resizes it.\n"
@@ -4657,13 +5029,13 @@ class Finder:
         )
 
     def ask_fields(self, title: str, fields: list[tuple[str, str]], note: str = "") -> list[str] | None:
-        """A small dark dialog with one entry per field. None if cancelled."""
+        """A small dialog with one entry per field. None if cancelled."""
         dialog = tk.Toplevel(self.root)
         dialog.title(title)
         dialog.configure(bg=INK)
         dialog.transient(self.root)
         dialog.resizable(False, False)
-        dark_titlebar(dialog)
+        dark_titlebar(dialog, page_is_dark())
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
         if note:
@@ -4819,7 +5191,6 @@ class Finder:
             save_settings(self.settings)
         except OSError:
             pass
-        self.bridge.close()
         clear_previews()
         self.root.destroy()
 
@@ -4941,12 +5312,12 @@ class Finder:
             self.after_id = None
 
     def stop(self, drop_audio: bool = False) -> None:
+        self.roll_place = None
         self.play_token += 1
         self.preparing = False
         self.playing = None
         self.pending_start = None
         self.pending_hold = False
-        self.pending_follow = False
         self.pending_pedal = False
         self.cancel_tick()
         close_preview()
@@ -5078,7 +5449,7 @@ class Finder:
         dialog.configure(bg=INK)
         dialog.transient(self.root)
         dialog.resizable(False, False)
-        dark_titlebar(dialog)
+        dark_titlebar(dialog, page_is_dark())
         frame = ttk.Frame(dialog, padding=18)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Save MIDI for the RC-10R", style="Song.TLabel").pack(anchor="w")

@@ -10,7 +10,11 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -20,9 +24,10 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
+# Songsterr declines an outdated browser (HTTP 403, ERR_ACCESS_POLICY). Keep this on a current Chrome.
 BROWSER = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
 API = "https://www.songsterr.com/api"
 TRACK_HOST = "https://dqsljvtekg760.cloudfront.net"
@@ -131,7 +136,75 @@ def same_title(left: str, right: str) -> bool:
 
 
 def _get(url: str, timeout: int = 15) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": BROWSER})
+    """Download one Songsterr URL.
+
+    Python's own client is declined (HTTP 403, ERR_ACCESS_POLICY). curl is
+    accepted when it asks for JSON as a current browser and does not ask to
+    decompress the reply itself; that extra header is declined too. Gzip bodies
+    are unpacked below.
+    """
+    curl = shutil.which("curl")
+    if curl:
+        return _get_curl(curl, url, timeout)
+    return _get_urllib(url, timeout)
+
+
+def _get_curl(curl: str, url: str, timeout: int) -> bytes:
+    fd, path = tempfile.mkstemp(prefix="songsterr-")
+    os.close(fd)
+    try:
+        try:
+            result = subprocess.run(
+                [
+                    curl, "-sS", "--http1.1",
+                    "--max-time", str(timeout),
+                    "-A", BROWSER,
+                    "-H", "Accept: application/json, text/plain, */*",
+                    "-H", "Referer: https://www.songsterr.com/",
+                    "-o", path,
+                    "-w", "%{http_code}",
+                    url,
+                ],
+                capture_output=True,
+                timeout=timeout + 5,
+                check=False,
+                # curl is a console program. Without this, each request flashes a window.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OSError("the connection broke (timed out)") from exc
+        code_text = result.stdout.decode("ascii", "replace").strip()
+        try:
+            code = int(code_text)
+        except ValueError:
+            code = 0
+        if result.returncode != 0 and code == 0:
+            detail = result.stderr.decode("utf-8", "replace").strip() or f"curl exited {result.returncode}"
+            raise OSError(f"the connection broke ({detail})")
+        data = Path(path).read_bytes()
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if code >= 400:
+        raise urllib.error.HTTPError(url, code, "Forbidden" if code == 403 else "Error", hdrs=None, fp=None)
+    if code != 200:
+        raise OSError(f"Songsterr replied HTTP {code or 'none'}")
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return data
+
+
+def _get_urllib(url: str, timeout: int) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BROWSER,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.songsterr.com/",
+        },
+    )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read()
@@ -167,19 +240,31 @@ def find(artist: str, title: str, with_track: bool = True) -> Tab | None:
     return tab
 
 
-def search_tabs(query: str, limit: int = 40) -> list[Tab]:
-    """Songsterr's own search, keeping the songs that have a drum part. Bars are not loaded."""
+def search_tabs(query: str, limit: int = 40, kind: str = "drums") -> list[Tab]:
+    """Songsterr's own search, keeping the songs that have a part of that kind. Bars are not loaded.
+
+    Searching for guitar or bass lists the songs that have drums first, since the drums are what
+    the MIDI is built from; the rest follow, and have drum_track None.
+    """
     songs = _json(f"{API}/songs?pattern=" + urllib.parse.quote(query.strip()) + "&size=50")
     found: list[Tab] = []
     for song in songs if isinstance(songs, list) else []:
         if song.get("isJunk"):
             continue
         tab = tab_for(song, "", "")
-        if tab is not None and tab.drum_track is not None:
-            found.append(tab)
-        if len(found) >= limit:
+        if tab is None:
+            continue
+        if kind == "drums":
+            if tab.drum_track is None:
+                continue
+        elif tab.best_part(kind) is None:
+            continue
+        found.append(tab)
+        if kind == "drums" and len(found) >= limit:
             break
-    return found
+    if kind != "drums":
+        found.sort(key=lambda tab: tab.drum_track is None)
+    return found[:limit]
 
 
 def tab_for(song: dict, artist: str, title: str) -> Tab | None:
@@ -661,10 +746,17 @@ def drums_to_midi(track: dict, ppq: int) -> TabDrums:
 class TabNotes:
     """A guitar or bass part as notes on its played bars.
 
-    Each note is (bar, start, length, string, fret, flags). bar counts played bars from 0.
+    Each note is (bar, start, length, string, fret, flags, detail). bar counts played bars from 0.
     start and length are shares of that bar. string 0 is the highest string, so
     tuning[string] is its open pitch. flags: d dead, g ghost, t tied to the note before,
-    s slide, h hammer-on or pull-off, b bend, p palm mute, a accent.
+    s slide (with u or w when it runs out upwards or downwards, i or j when it comes in from
+    below or above; a plain s slides to the next note), h hammer-on or pull-off to the next note,
+    b bend, v vibrato (V a wide one), o harmonic, z trill, k tapped, r let ring, p palm mute,
+    a accent, c staccato. detail is a dict with the bend's points, the harmonic's kind or the
+    trill's second fret, or None when a note has none of those.
+
+    marks are the part's own written notes as (bar, start, text); sections are the markers on
+    its bars as (bar, name), such as "Guitar Solo" or "Chorus 1".
     """
 
     name: str
@@ -672,8 +764,10 @@ class TabNotes:
     strings: int
     tuning: list[int]
     bars: int
-    notes: list[tuple[int, float, float, int, int, str]]
+    notes: list[tuple]
     program: int = -1
+    marks: list[tuple[int, float, str]] = field(default_factory=list)
+    sections: list[tuple[int, str]] = field(default_factory=list)
 
 
 def fetch_part(tab: Tab, index: int) -> dict:
@@ -701,7 +795,9 @@ def part_to_notes(track: dict) -> TabNotes:
     tuning = (tuning + [0] * strings)[:strings]
     meters = measure_meters(measures)
     order = play_order(measures)
-    notes: list[tuple[int, float, float, int, int, str]] = []
+    notes: list[tuple] = []
+    marks: list[tuple[int, float, str]] = []
+    sections: list[tuple[int, str]] = []
     try:
         program = int(track.get("instrumentId"))
     except (TypeError, ValueError):
@@ -720,6 +816,9 @@ def part_to_notes(track: dict) -> TabNotes:
             )
             if 0 < filled < length:
                 length = filled
+        name = marker_text(measure.get("marker"))
+        if name:
+            sections.append((played, clean_marker(name)))
         if measure.get("rest"):
             continue
         for voice in measure.get("voices") or []:
@@ -730,6 +829,10 @@ def part_to_notes(track: dict) -> TabNotes:
                 at = position - min(duration, Fraction(1, 32)) if grace == "beforeBeat" else position
                 if not grace:
                     position += duration
+                if at < length:
+                    written = marker_text(beat.get("text"))
+                    if written:
+                        marks.append((played, float(max(Fraction(0), at) / length), written))
                 if beat.get("rest") or at >= length:
                     continue
                 for note in beat.get("notes") or []:
@@ -742,13 +845,33 @@ def part_to_notes(track: dict) -> TabNotes:
                     if not 0 <= string < strings or not 0 <= fret <= 99:
                         continue
                     flags = ""
-                    for key, letter in (("dead", "d"), ("ghost", "g"), ("tie", "t"), ("slide", "s"), ("hp", "h"), ("bend", "b")):
+                    for key, letter in (("dead", "d"), ("ghost", "g"), ("tie", "t"), ("hp", "h")):
                         if note.get(key):
                             flags += letter
+                    if note.get("slide"):
+                        flags += SLIDES.get(str(note["slide"]).lower(), "s")
+                    detail: dict = {}
+                    if note.get("bend"):
+                        flags += "b"
+                        detail["bend"] = bend_points(note["bend"])
+                    if note.get("leftHandVibrato"):
+                        flags += "V" if str(note["leftHandVibrato"]).lower() == "wide" else "v"
+                    if note.get("harmonic"):
+                        flags += "o"
+                        detail["harmonic"] = str(note["harmonic"])
+                    if isinstance(note.get("trill"), dict):
+                        flags += "z"
+                        detail["trill"] = note["trill"].get("auxiliaryFret")
+                    if beat.get("tapping"):
+                        flags += "k"
+                    if beat.get("letRing"):
+                        flags += "r"
                     if beat.get("palmMute") or note.get("palmMute"):
                         flags += "p"
                     if note.get("accentuated"):
                         flags += "a"
+                    if note.get("staccato"):
+                        flags += "c"
                     notes.append((
                         played,
                         float(max(Fraction(0), at) / length),
@@ -756,8 +879,10 @@ def part_to_notes(track: dict) -> TabNotes:
                         string,
                         fret,
                         flags,
+                        detail or None,
                     ))
     notes.sort(key=lambda item: (item[0], item[1], item[3]))
+    marks.sort(key=lambda item: (item[0], item[1]))
     return TabNotes(
         name=part_name(str(track.get("name") or "Part")),
         kind=part_kind(track),
@@ -766,7 +891,46 @@ def part_to_notes(track: dict) -> TabNotes:
         bars=len(order),
         notes=notes,
         program=program,
+        marks=marks,
+        sections=sections,
     )
+
+
+# How Songsterr names slides: the ones that run into the next note, and the ones that start or end a note.
+SLIDES = {
+    "shift": "s", "legato": "s", "downwards": "sw", "upwards": "su",
+    "below": "si", "belowshift": "si", "above": "sj", "abovelegato": "sj",
+}
+
+
+def marker_text(value) -> str:
+    """The words in a marker or a written note, which Songsterr gives as {"text": ...} or plain text."""
+    text = value.get("text") if isinstance(value, dict) else value
+    return " ".join(str(text).split()) if isinstance(text, (str, int, float)) and str(text).strip() else ""
+
+
+def clean_marker(text: str) -> str:
+    """A section marker as the tab names it: "[A] Verse 1 - 16 bars" and "Intro - 0:00" become "Verse 1" and "Intro"."""
+    text = clean_name(text)
+    text = re.sub(r"\s*[-–]\s*(\d+:\d{2}|\d+\s*bars?)\s*$", "", text, flags=re.IGNORECASE)
+    return text.strip() or "Part"
+
+
+def bend_points(bend) -> tuple[tuple[int, float], ...]:
+    """A bend as (position 0-60 along the note, how far up, in 1/100 of a tone) points, starting from the note's own pitch."""
+    points: list[tuple[int, float]] = []
+    if isinstance(bend, dict):
+        for point in bend.get("points") or []:
+            try:
+                points.append((max(0, min(60, int(point["position"]))), float(point["tone"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not points:
+            try:
+                points = [(0, 0.0), (60, float(bend.get("tone") or 0))]
+            except (TypeError, ValueError):
+                points = []
+    return tuple(points)
 
 
 def sections_from(bars: list[dict]) -> list[tuple[int, int, str]]:

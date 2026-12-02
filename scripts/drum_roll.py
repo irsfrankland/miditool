@@ -47,6 +47,7 @@ GHOST = 50
 ACCENT = 108
 MARGIN = 1.2  # how much extra time, as a share of the window, is drawn on each side
 PLAYED = "#6e7380"  # notes left of the playhead turn this gray instead of sitting under a fade
+NOTE_INK = CHART_BG  # a letter drawn on a colored note; theme.apply overwrites this
 
 
 def mix(back: str, front: str, amount: float) -> str:
@@ -54,6 +55,42 @@ def mix(back: str, front: str, amount: float) -> str:
     one = [int(back[i : i + 2], 16) for i in (1, 3, 5)]
     two = [int(front[i : i + 2], 16) for i in (1, 3, 5)]
     return "#" + "".join(f"{round(a + (b - a) * amount):02x}" for a, b in zip(one, two))
+
+
+def luminance(color: str) -> float:
+    """How light a #rrggbb color is, from 0 to 1."""
+    def channel(pair: str) -> float:
+        value = int(pair, 16) / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    red, green, blue = (channel(color[index : index + 2]) for index in (1, 3, 5))
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast(page: str, color: str) -> float:
+    """WCAG contrast of two #rrggbb colors. 4.5 is the usual bar for small text."""
+    lighter = max(luminance(page), luminance(color))
+    darker = min(luminance(page), luminance(color))
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def readable(page: str, color: str, amount: float = 1.0) -> str:
+    """A tint of color on page. Dark pages keep the tint. Light pages darken it until text reads."""
+    tinted = mix(page, color, amount)
+    if luminance(page) < 0.45 or contrast(page, tinted) >= 4.5:
+        return tinted
+    ink = "#14110e"
+    best = ink
+    low, high = 0.0, 1.0
+    for _ in range(10):
+        mid = (low + high) / 2
+        trial = mix(tinted, ink, mid)
+        if contrast(page, trial) >= 4.5:
+            best = trial
+            high = mid
+        else:
+            low = mid
+    return best
 
 
 def row_for(note: int) -> int | None:
@@ -66,7 +103,7 @@ def tab_events(ticks: list, bounds: list, bar_ms: list, shift: int, half: bool) 
 
     Each tab bar lands on the MIDI bar the line-up says it belongs to, and hits keep their
     place inside the bar. Tab bars with no MIDI bar to land on are left out. This is the same
-    mapping the Chrome follow uses.
+    mapping the chart uses.
     """
     out: list[list[int]] = []
     bars = len(bounds) - 1
@@ -113,6 +150,8 @@ class SlidingRoll(ttk.Frame):
         self._size = (0, 0)
         self.redraws = 0
         self.followers: list = []  # called with the position every frame, so other rolls move in step with this one
+        self.on_pan = None  # called with a time change (ms) when the roll is dragged sideways
+        self._drag_x: int | None = None
         # Each note: canvas items, song time (ms), live fill colour, already gray?
         # Kept in song-time order so paint_played can walk a frontier instead of every note.
         self._notes: list[tuple[tuple[int, ...], float, str, bool]] = []
@@ -139,6 +178,31 @@ class SlidingRoll(ttk.Frame):
         """Move the roll to song time position (ms)."""
         self.position = float(position)
         self.redraw()
+
+    def bind_drag(self) -> None:
+        """Click and drag moves through the song. The wheel is left free to scroll the window."""
+        canvas = self.canvas
+        canvas.configure(cursor="hand2")
+        canvas.bind("<ButtonPress-1>", self._drag_press)
+        canvas.bind("<B1-Motion>", self._drag_motion)
+        canvas.bind("<ButtonRelease-1>", self._drag_release)
+
+    def _drag_press(self, event: tk.Event) -> None:
+        self._drag_x = event.x
+
+    def _drag_motion(self, event: tk.Event) -> None:
+        if self._drag_x is None or not self.on_pan:
+            return
+        dx = event.x - self._drag_x
+        if dx == 0:
+            return
+        self._drag_x = event.x
+        plot = max(1, self.canvas.winfo_width() - GUTTER - 8)
+        # Dragging the notes to the right shows an earlier part of the song.
+        self.on_pan(-dx / plot * self.window_ms)
+
+    def _drag_release(self, _event: tk.Event) -> None:
+        self._drag_x = None
 
     def remember_note(self, items: int | tuple[int, ...] | list[int], ms: float, fill: str) -> None:
         """Keep a drawn note so it can turn gray once the playhead passes it."""
@@ -269,7 +333,7 @@ class DrumRoll(SlidingRoll):
         self.bar_font = tkfont.Font(self.canvas, family="Segoe UI", size=8)
         self.head_font = tkfont.Font(self.canvas, family="Segoe UI", size=9, weight="bold")
         self.canvas.bind("<Configure>", lambda _event: self.redraw())
-        self.canvas.bind("<MouseWheel>", self._wheel)
+        self.bind_drag()
         self._label_zoom()
         self._switch(notify=False)
         self._frame()
@@ -329,10 +393,6 @@ class DrumRoll(SlidingRoll):
         self.zoom_label["text"] = f"{self.window_ms / 1000:g} s"
         self.zoom_in_button.configure(state="normal" if self.can_zoom(1) else "disabled")
         self.zoom_out_button.configure(state="normal" if self.can_zoom(-1) else "disabled")
-
-    def _wheel(self, event: tk.Event) -> str:
-        self.zoom(-1 if event.delta > 0 else 1)
-        return "break"
 
     def _switch(self, notify: bool = True) -> None:
         self.midi_radio.configure(state="normal" if self.show_roll.get() else "disabled")
@@ -398,7 +458,7 @@ class DrumRoll(SlidingRoll):
         for index, (_key, label, color, _shape, _notes) in enumerate(ROWS):
             y = body + index * ROW_H
             canvas.create_rectangle(0, y, left - 2, y + ROW_H, fill=ROW_A if index % 2 == 0 else ROW_B, outline="")
-            canvas.create_text(left - 8, y + ROW_H // 2, text=label, anchor="e", fill=mix(CHART_BG, color, 0.85), font=self.label_font)
+            canvas.create_text(left - 8, y + ROW_H // 2, text=label, anchor="e", fill=readable(CHART_BG, color, 0.85), font=self.label_font)
         canvas.create_line(now_x, 0, now_x, bottom, fill=NOW_LINE, width=2)
         self.paint_played()
 

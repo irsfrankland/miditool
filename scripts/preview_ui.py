@@ -17,6 +17,7 @@ from tkinter import ttk
 
 import build_section_chart as chart
 import string_synth
+from drum_roll import readable
 
 ROLE = {
     "intro": "#2f9e62",
@@ -53,8 +54,6 @@ LANES = (
     ("C", "Cymbals", {42, 44, 46, 49, 51, 52, 53, 55, 57, 59}, "#5ec4d6"),
 )
 CRASHES = {49, 52, 55, 57}
-LANE_HEIGHT = 10
-LANE_GAP = 3
 PLOT_MIN = 72
 FOLLOW_AGAIN_S = 1.5
 
@@ -149,9 +148,6 @@ class SectionChart(ttk.Frame):
         self.canvas.configure(cursor="hand2", takefocus=True)
         self.canvas.bind("<Motion>", self._on_hover)
         self.canvas.bind("<Leave>", lambda _event: self._hide_pick())
-        self.canvas.bind("<MouseWheel>", self._on_pan_wheel)
-        self.canvas.bind("<Shift-MouseWheel>", self._on_zoom_wheel)
-        self.canvas.bind("<Control-MouseWheel>", self._on_zoom_wheel)
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<Double-Button-1>", self._double)
         self.canvas.bind("<B1-Motion>", self._motion)
@@ -163,10 +159,8 @@ class SectionChart(ttk.Frame):
         self.bar_font = tkfont.Font(self.canvas, family="Segoe UI", size=9)
         self.axis_font = tkfont.Font(self.canvas, family="Segoe UI", size=9)
         self.axis_bold = tkfont.Font(self.canvas, family="Segoe UI", size=9, weight="bold")
-        self.lane_font = tkfont.Font(self.canvas, family="Segoe UI", size=8, weight="bold")
         self._font_sizes = [(font, int(font.cget("size"))) for font in
-                            (self.name_font, self.bar_font, self.axis_font, self.axis_bold, self.lane_font)]
-        self.lane_height = LANE_HEIGHT
+                            (self.name_font, self.bar_font, self.axis_font, self.axis_bold)]
         self._base = 18
         self._span = 94
         self._drawn_height = 0
@@ -177,7 +171,6 @@ class SectionChart(ttk.Frame):
         """Grow or shrink the chart text; rows and lanes follow the text size."""
         for font, size in self._font_sizes:
             font.configure(size=max(6, round(size * scale)))
-        self.lane_height = max(7, round(LANE_HEIGHT * scale))
         self._redraw()
 
     def _fit_region(self, width: int | None = None) -> None:
@@ -234,18 +227,81 @@ class SectionChart(ttk.Frame):
         self._user_moved()
         self.canvas.xview(*args)
 
-    def _on_zoom_wheel(self, event: tk.Event) -> str:
-        self._user_moved()
-        self.zoom(1 if event.delta > 0 else -1, event.x)
-        return "break"
+    def _press(self, event: tk.Event) -> None:
+        """A drag slides the chart. A click selects a bar. Shift+drag selects a range."""
+        if not self._hits:
+            return
+        self.canvas.focus_set()
+        self._press_x = event.x
+        self._dragged = False
+        if event.state & 0x0001 and self.in_plot(event):
+            self._panning = False
+            self._press_bar = self.bar_at(event)
+            return
+        self._panning = True
+        self._press_bar = self.bar_at(event) if self.in_plot(event) else None
+        self.canvas.scan_mark(event.x, 0)
 
-    def _on_pan_wheel(self, event: tk.Event) -> str:
-        self._user_moved()
-        self.canvas.xview_scroll(-3 if event.delta > 0 else 3, "units")
-        return "break"
+    def _double(self, event: tk.Event) -> None:
+        """Double-click on a selectable bar plays from it; elsewhere it is an ordinary press."""
+        if not self._hits or not self.in_plot(event):
+            self._press(event)
+            return
+        self._press_bar = None
+        self._panning = False
+        if self.on_bar_double is not None:
+            self.on_bar_double(self.bar_at(event))
+
+    def _motion(self, event: tk.Event) -> None:
+        if self._panning:
+            if abs(event.x - self._press_x) <= 4:
+                return
+            self._dragged = True
+            self._user_moved()
+            self.canvas.scan_dragto(event.x, 0, gain=1)
+            return
+        if self._press_bar is None:
+            return
+        self._on_hover(event)
+        bar = self.bar_at(event)
+        if bar is None:
+            return
+        if abs(event.x - self._press_x) > 4 or bar != self._press_bar:
+            self._dragged = True
+            start, end = sorted((self._press_bar, bar))
+            self.show_selection(start, end)
+
+    def _release(self, event: tk.Event) -> None:
+        if self._panning:
+            self._panning = False
+            if self._dragged:
+                return
+            bar = self._press_bar
+            self._press_bar = None
+            if bar is None:
+                if self.on_deselect is not None:
+                    self.on_deselect()
+                return
+            if self.on_bar_click is not None:
+                self.on_bar_click(bar)
+            return
+        if self._press_bar is None:
+            return
+        bar = self.bar_at(event) or self._press_bar
+        pressed = self._press_bar
+        dragged = self._dragged
+        self._press_bar = None
+        if dragged:
+            start, end = sorted((pressed, bar))
+            self.show_selection(start, end)
+            if self.on_bars_chosen is not None:
+                self.on_bars_chosen(start, end)
+            return
+        if self.on_bar_click is not None:
+            self.on_bar_click(bar)
 
     def in_plot(self, event: tk.Event, past_end: bool = False) -> bool:
-        """True over the bars or the section names above them. Clicks there select; below, a click deselects and a drag pans."""
+        """True over the bars or the section names above them. A click there selects; a drag slides the chart."""
         if not self._hits:
             return False
         x = self.canvas.canvasx(event.x)
@@ -330,68 +386,6 @@ class SectionChart(ttk.Frame):
         self.canvas.create_text(x0 + 4, self.plot_top + 6, text=label, anchor="nw", fill=INK, font=self.bar_font, tags="insert")
         self._fit_region(max(self.full_width, x1 + 16))
         self._raise_playhead()
-
-    def _press(self, event: tk.Event) -> None:
-        if not self._hits:
-            return
-        self.canvas.focus_set()
-        if not self.in_plot(event):
-            self._panning = True
-            self._press_x = event.x
-            self._dragged = False
-            self.canvas.scan_mark(event.x, 0)
-            return
-        self._press_bar = self.bar_at(event)
-        self._press_x = event.x
-        self._dragged = False
-
-    def _double(self, event: tk.Event) -> None:
-        """Double-click on a selectable bar plays from it; elsewhere it is an ordinary press."""
-        if not self._hits or not self.in_plot(event):
-            self._press(event)
-            return
-        self._press_bar = None
-        if self.on_bar_double is not None:
-            self.on_bar_double(self.bar_at(event))
-
-    def _motion(self, event: tk.Event) -> None:
-        if self._panning:
-            if abs(event.x - self._press_x) > 4:
-                self._dragged = True
-            self._user_moved()
-            self.canvas.scan_dragto(event.x, 0, gain=1)
-            return
-        if self._press_bar is None:
-            return
-        self._on_hover(event)
-        bar = self.bar_at(event)
-        if bar is None:
-            return
-        if abs(event.x - self._press_x) > 4 or bar != self._press_bar:
-            self._dragged = True
-            start, end = sorted((self._press_bar, bar))
-            self.show_selection(start, end)
-
-    def _release(self, event: tk.Event) -> None:
-        if self._panning:
-            self._panning = False
-            if not self._dragged and self.on_deselect is not None:
-                self.on_deselect()
-            return
-        if self._press_bar is None:
-            return
-        bar = self.bar_at(event) or self._press_bar
-        pressed = self._press_bar
-        dragged = self._dragged
-        self._press_bar = None
-        if dragged:
-            start, end = sorted((pressed, bar))
-            self.show_selection(start, end)
-            if self.on_bars_chosen is not None:
-                self.on_bars_chosen(start, end)
-            return
-        if self.on_bar_click is not None:
-            self.on_bar_click(bar)
 
     def show_selection(self, start: int | None, end: int | None) -> None:
         self.canvas.delete("selection")
@@ -607,15 +601,12 @@ class SectionChart(ttk.Frame):
         self.ruler_top = rc_top + max(rc_rows, 1) * rc_stride + 2
         meter_row = self.ruler_top + ruler_h + (4 if ruler_h else 2)
         self.plot_top = meter_row + meter_h - 1
-        lane_rows = len(LANES) if self._lanes else 0
-        lane_step = self.lane_height + LANE_GAP
-        below = 5 + lane_rows * lane_step + 6 + max(axis_rows, 1) * axis_stride + 8
+        below = 6 + max(axis_rows, 1) * axis_stride + 8
         room = self.canvas.winfo_height()
         plot_h = max(PLOT_MIN, room - self.plot_top - below) if room > 50 else PLOT_MIN
         self._drawn_height = room
         self.plot_bottom = self.plot_top + plot_h
-        lane_top = self.plot_bottom + 5
-        axis_top = lane_top + lane_rows * lane_step + 6
+        axis_top = self.plot_bottom + 6
         content = axis_top + max(axis_rows, 1) * axis_stride + 8
         self._content = content
         self.canvas.configure(height=self.plot_top + PLOT_MIN + below)
@@ -649,26 +640,16 @@ class SectionChart(ttk.Frame):
                 self.canvas.create_oval(
                     middle - radius, y - 4 - 2 * radius, middle + radius, y - 4, fill=INK, outline="", tags="crash"
                 )
-        if self._lanes:
-            peaks = [max((row[lane] for row in self._lanes), default=0) or 1 for lane in range(len(LANES))]
-            for lane, (short, _name, _notes, color) in enumerate(LANES):
-                top = lane_top + lane * lane_step
-                self.canvas.create_text(10, top + self.lane_height / 2, text=short, fill=color, anchor="w", font=self.lane_font)
-                for bar, row in enumerate(self._lanes[: len(hits)], start=1):
-                    value = row[lane]
-                    x = self.pad + (bar - 1) * self.step
-                    fill = _blend(color, 0.12) if value == 0 else _blend(color, 0.3 + 0.7 * value / peaks[lane])
-                    self.canvas.create_rectangle(x, top, x + self.bar_w, top + self.lane_height, fill=fill, width=0, tags="lane")
         for bar in section_starts:
             x = self.pad + (bar - 1) * self.step
             self.canvas.create_line(x, self.plot_top, x, self.plot_bottom, fill=INK, width=1)
         for label in part_labels:
             y = first_row + label["row"] * part_stride
-            self.canvas.create_text(label["x"], y, text=label["text"], fill="#e6d3a8", anchor="w", font=self.name_font)
-            self.canvas.create_text(label["x"], y + (name_h + bar_h) / 2 + 1, text=label["bar"], fill="#d9c79d", anchor="w", font=self.bar_font)
+            self.canvas.create_text(label["x"], y, text=label["text"], fill=readable(CHART_BG, "#e6d3a8"), anchor="w", font=self.name_font)
+            self.canvas.create_text(label["x"], y + (name_h + bar_h) / 2 + 1, text=label["bar"], fill=readable(CHART_BG, "#d9c79d"), anchor="w", font=self.bar_font)
         for label in rc_labels:
             y = rc_top + label["row"] * rc_stride
-            self.canvas.create_text(label["x"], y, text=label["text"], fill=label["fill"], anchor="w", font=self.name_font)
+            self.canvas.create_text(label["x"], y, text=label["text"], fill=readable(CHART_BG, label["fill"]), anchor="w", font=self.name_font)
         for label in axis_labels:
             y = axis_top + label["row"] * axis_stride
             self.canvas.create_text(label["x"], y, text=label["text"], fill=label["fill"], anchor="n", font=label["font"])

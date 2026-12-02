@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import gc
 import json
-import socket
 import tempfile
 import time
 import tkinter as tk
@@ -19,18 +18,11 @@ from unittest import mock
 from tests.support import drum_midi, fake_bass_track, fake_drum_track, fake_guitar_track, fake_vocal_track
 
 import build_section_chart as chart
-import chrome_bridge
 import find_drum_midi as finder
 import songsterr
 
 PATTERN = [3, 8, 8, 6, 12, 12, 4, 9, 9, 2, 14, 14, 7, 5, 11, 11, 3, 8, 8, 1, 13, 13, 6, 10]
 MIDI_HITS = [2, 4] + PATTERN  # 26 bars; the tab starts two bars in
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def fake_tab(title="Test Song", artist="Test Band", hits=PATTERN) -> songsterr.Tab:
@@ -64,7 +56,6 @@ class GuiCase(unittest.TestCase):
         self.status_log: list[str] = []
         self.dialogs: list[tuple[str, str]] = []
 
-        port = free_port()
         patches = [
             mock.patch.object(chart, "MAP_PATH", song_list),
             mock.patch.object(finder, "SETTINGS_PATH", base / "settings.json"),
@@ -75,7 +66,6 @@ class GuiCase(unittest.TestCase):
             mock.patch.object(finder, "ARTWORK", base / "art"),
             mock.patch.object(finder, "INCOMING", base / "incoming"),
             mock.patch.object(finder, "EXPORTS", base / "exports"),
-            mock.patch.object(finder, "ChromeBridge", lambda: chrome_bridge.ChromeBridge(port)),
             mock.patch.object(finder, "audio_command", lambda *a, **k: None),
             mock.patch.object(finder, "lookup_songsterr", lambda artist, title: (self.tab, "")),
             mock.patch.object(songsterr, "popular_catalog_cached", lambda *a, **k: ([], [])),
@@ -118,7 +108,7 @@ class GuiCase(unittest.TestCase):
     def close(self):
         app = self.app
         root = app.root
-        for step in (lambda: app.stop(drop_audio=True), app.bridge.close):
+        for step in (lambda: app.stop(drop_audio=True),):
             try:
                 step()
             except (tk.TclError, OSError):
@@ -181,6 +171,160 @@ class Startup(GuiCase):
                      app.on_add, app.on_stop, app.on_shift_auto, lambda: app.on_shift(1), lambda: app.on_shift(-1),
                      lambda: app.play("all"), lambda: app.play("pattern1"), app.on_use_tab, app.copy_ranges):
             call()
+        self.assertNoErrors()
+
+
+class SongListTree(GuiCase):
+    def seed_songs(self):
+        drums = self.base / "Drum Tracks"
+        for artist, title, slug in (
+            ("Zebra", "Yellow", "yellow"),
+            ("Zebra", "Apple", "apple"),
+            ("Alpha", "Moon", "moon"),
+            ("Alpha", "Day", "day"),
+        ):
+            folder = drums / artist
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{title}.mid"
+            path.write_bytes(drum_midi([4, 4, 4, 4]))
+            self.app.catalog["songs"].append({
+                "id": slug,
+                "artist": artist,
+                "title": title,
+                "file": f"{artist}/{title}.mid",
+                "divisions": {key: [1, 1] for key, _label, _fill in finder.DIVISIONS},
+                "notes": [],
+            })
+        chart.MAP_PATH.write_text(json.dumps(self.app.catalog), encoding="utf-8")
+        # Only the seeded list matters here; hide the throwaway source MIDI.
+        self.app.source_files = []
+        self.app.reload_songs()
+        self.pump(0.2)
+
+    def artist_names(self):
+        names = []
+        tree = self.app.saved_list
+        for iid in tree.get_children(""):
+            if not iid.startswith("artist:"):
+                continue
+            text = tree.item(iid, "text")
+            for suffix in (f"  {finder.STAR_ON}", f"  {finder.STAR_OFF}"):
+                if text.endswith(suffix):
+                    text = text[: -len(suffix)]
+                    break
+            names.append(text)
+        return names
+
+    def test_songs_are_alphabetical_under_each_artist(self):
+        self.seed_songs()
+        tree = self.app.saved_list
+        self.assertEqual(self.artist_names(), ["Alpha", "Zebra"])
+        alpha = tree.get_children("")[0]
+        zebra = tree.get_children("")[1]
+        self.assertTrue(tree.item(alpha, "text").endswith(f"Alpha  {finder.STAR_OFF}"))
+        self.assertEqual([tree.item(iid, "text") for iid in tree.get_children(alpha)], ["Day", "Moon"])
+        self.assertEqual([tree.item(iid, "text") for iid in tree.get_children(zebra)], ["Apple", "Yellow"])
+        self.assertNoErrors()
+
+    def test_expand_and_collapse_all_artists(self):
+        self.seed_songs()
+        tree = self.app.saved_list
+        self.app.collapse_song_artists()
+        self.assertTrue(all(not tree.item(iid, "open") for iid in tree.get_children("") if iid.startswith("artist:")))
+        self.app.expand_song_artists()
+        self.assertTrue(all(tree.item(iid, "open") for iid in tree.get_children("") if iid.startswith("artist:")))
+        self.assertNoErrors()
+
+    def test_artists_start_collapsed_and_stay_as_they_were_left(self):
+        self.seed_songs()
+        tree = self.app.saved_list
+        artists = [iid for iid in tree.get_children("") if iid.startswith("artist:")]
+        self.assertTrue(artists)
+        self.assertTrue(all(not tree.item(iid, "open") for iid in artists))
+        tree.item(artists[0], open=True)
+        self.app.fill_song_tree()
+        now = [iid for iid in tree.get_children("") if iid.startswith("artist:")]
+        self.assertTrue(tree.item(now[0], "open"))
+        self.assertFalse(tree.item(now[1], "open"))
+        self.app.song_search.set("a")
+        self.app.fill_song_tree()
+        self.app.song_search.set("")
+        self.app.fill_song_tree()
+        after = [iid for iid in tree.get_children("") if iid.startswith("artist:")]
+        self.assertTrue(all(not tree.item(iid, "open") for iid in after))
+        self.assertNoErrors()
+
+    def test_favorite_artists_rise_to_the_top(self):
+        self.seed_songs()
+        zebra = next(iid for iid in self.app.saved_list.get_children("") if "Zebra" in self.app.saved_list.item(iid, "text"))
+        self.app.toggle_favorite_artist(zebra)
+        names = self.artist_names()
+        self.assertEqual(names[0], "Zebra")
+        self.assertTrue(self.app.saved_list.item(self.app.saved_list.get_children("")[0], "text").endswith(finder.STAR_ON))
+        self.assertIn(finder.artist_key("Zebra"), self.app.favorite_artists)
+        self.assertEqual(self.app.settings.get("favoriteArtists"), sorted(self.app.favorite_artists))
+        self.assertNoErrors()
+
+    def test_the_star_sits_after_the_name_and_only_it_toggles(self):
+        from types import SimpleNamespace
+
+        self.seed_songs()
+        app = self.app
+        app.root.deiconify()
+        app.root.geometry("1300x900+0+0")
+        self.pump(0.4)
+        tree = app.saved_list
+        row = tree.get_children("")[0]
+        self.assertTrue(tree.item(row, "text").endswith(f"  {finder.STAR_OFF}"))
+        bbox = tree.bbox(row)
+        y = bbox[1] + bbox[3] // 2
+        left = next(x for x in range(bbox[0], bbox[0] + 80) if tree.identify_element(x, y) == "text")
+        font = finder._FONTS[finder.UI_FONT]
+        text = tree.item(row, "text")
+        self.assertIsNone(app.on_song_tree_press(SimpleNamespace(x=left + 3, y=y)))
+        self.assertFalse(app.favorite_artists)
+        self.assertEqual(app.on_song_tree_press(SimpleNamespace(x=left + font.measure(text[:-1]) + 4, y=y)), "break")
+        self.assertIn(finder.artist_key("Alpha"), app.favorite_artists)
+        self.assertNoErrors()
+
+    def test_named_list_shows_first_and_songs_stay_under_their_artist(self):
+        self.seed_songs()
+        for song in self.app.catalog["songs"]:
+            if song["id"] in ("yellow", "moon"):
+                song["lists"] = ["Karaoke Potentials"]
+        chart.MAP_PATH.write_text(json.dumps(self.app.catalog), encoding="utf-8")
+        self.app.reload_songs()
+        self.pump(0.2)
+        tree = self.app.saved_list
+        top = tree.get_children("")
+        self.assertEqual(top[0], "list:Karaoke Potentials")
+        self.assertIn("Karaoke Potentials", tree.item(top[0], "text"))
+        self.assertFalse(tree.item(top[0], "open"))
+        members = [tree.item(iid, "text") for iid in tree.get_children(top[0])]
+        self.assertEqual(members, ["Alpha  -  Moon", "Zebra  -  Yellow"])
+        self.assertEqual(self.artist_names(), ["Alpha", "Zebra"])
+        self.assertEqual(self.app.song_by_iid["list:Karaoke Potentials:moon"]["title"], "Moon")
+        self.app.song_search.set("yellow")
+        self.app.fill_song_tree()
+        top = tree.get_children("")
+        self.assertEqual([tree.item(iid, "text").split("  ")[0] for iid in tree.get_children(top[0])], ["Zebra"])
+        self.app.song_search.set("")
+        self.app.fill_song_tree()
+        self.assertNoErrors()
+
+    def test_song_search_filters_by_title_without_knowing_the_artist(self):
+        self.seed_songs()
+        self.app.song_search.set("yellow")
+        self.app.fill_song_tree()
+        tree = self.app.saved_list
+        artists = [iid for iid in tree.get_children("") if iid.startswith("artist:")]
+        self.assertEqual(len(artists), 1)
+        self.assertIn("Zebra", tree.item(artists[0], "text"))
+        self.assertEqual([tree.item(iid, "text") for iid in tree.get_children(artists[0])], ["Yellow"])
+        self.assertTrue(tree.item(artists[0], "open"))
+        self.app.song_search.set("")
+        self.app.fill_song_tree()
+        self.assertEqual(self.artist_names(), ["Alpha", "Zebra"])
         self.assertNoErrors()
 
 
@@ -630,6 +774,21 @@ class DrumRollView(GuiCase):
         self.assertEqual(app.roll.sources["midi"], ([], []))
         self.assertNoErrors()
 
+    def test_the_wheel_scrolls_the_page_and_shift_zooms(self):
+        self.open_song()
+        app = self.app
+        zoom = app.chart.zoom_index
+        window = app.roll.window_ms
+        self.assertEqual(app._wheel(app.chart.canvas, 120, False), "break")
+        self.assertEqual(app.chart.zoom_index, zoom)
+        self.assertEqual(app.roll.window_ms, window)
+        self.assertEqual(app._wheel(app.chart.canvas, 120, True), "break")
+        self.assertEqual(app.chart.zoom_index, zoom + 1)
+        self.assertEqual(app._wheel(app.roll.canvas, 120, True), "break")
+        self.assertLess(app.roll.window_ms, window)
+        self.assertIsNone(app._wheel(app.saved_list, 120, False))
+        self.assertNoErrors()
+
     def test_midi_and_songsterr_drums_reach_the_roll(self):
         app = self.open_with_tab_drums()
         times, events = app.roll.sources["midi"]
@@ -990,6 +1149,24 @@ class PlayButtonAndTempo(GuiCase):
         for widget in (app.bpm_entry, app.bpm_down, app.bpm_up):
             self.assertEqual(str(widget["state"]), "normal")
 
+    def test_the_speed_buttons_set_a_share_of_the_tempo(self):
+        app = self.app
+        self.assertEqual(sorted(app.speed_presets), [0.25, 0.5, 0.75, 0.9])
+        for button in app.speed_presets.values():
+            self.assertEqual(str(button["state"]), "disabled")
+        self.open_song()
+        for share, bpm in ((0.9, "108"), (0.75, "90"), (0.5, "60"), (0.25, "30")):
+            button = app.speed_presets[share]
+            self.assertEqual(str(button["state"]), "normal")
+            self.assertEqual(button["text"], f"{round(share * 100)}%")
+            button.invoke()
+            self.assertAlmostEqual(app.speed(), share)
+            self.assertEqual(app.bpm_text.get(), bpm)
+            self.assertEqual(app.bpm_note["text"], f"{round(share * 100)}%")
+        app.reset_bpm()
+        self.assertEqual(app.speed(), 1.0)
+        self.assertNoErrors()
+
     def test_typing_a_tempo_sets_the_speed(self):
         self.open_song()
         app = self.app
@@ -1031,6 +1208,30 @@ class PlayButtonAndTempo(GuiCase):
         for _ in range(3):
             app.bpm_down.invoke()
         self.assertEqual(app.bpm_text.get(), "116")
+        self.assertNoErrors()
+
+    def test_plus_and_minus_while_playing_stop_without_rebuilding(self):
+        self.open_song()
+        app = self.app
+        app.start_playback(5, "test", None)
+        self.assertTrue(self.pump(5, lambda: app.playing is not None))
+        # Nudging must stop immediately and not queue a new render/resume.
+        before_gen = app.view["generation"]
+        app.bpm_up.invoke()
+        self.assertIsNone(app.playing)
+        self.assertFalse(app.preparing)
+        self.assertIsNone(app.pending_start)
+        self.assertEqual(app.bpm_text.get(), "121")
+        self.assertEqual(app.view["generation"], before_gen + 1)
+        app.bpm_up.invoke()
+        app.bpm_down.invoke()
+        self.assertEqual(app.bpm_text.get(), "121")
+        self.assertIsNone(app.playing)
+        self.assertFalse(app.preparing)
+        self.assertIsNone(app.pending_start)
+        self.pump(0.3)
+        self.assertIsNone(app.playing)
+        self.assertFalse(app.preparing)
         self.assertNoErrors()
 
     def test_the_playhead_moves_at_the_chosen_speed(self):
@@ -1152,34 +1353,6 @@ class PlayButtonAndTempo(GuiCase):
         app.on_stop()
         self.assertNoErrors()
 
-    def test_following_chrome_needs_the_original_tempo(self):
-        self.open_song()
-        app = self.app
-        def post():
-            now = int(time.time() * 1000)
-            app.bridge.receive({"songId": self.tab.song_id, "title": "Test Song", "playing": True, "measure": 1,
-                                "markAt": now, "markFraction": 0.0, "speed": 100, "sentAt": now})
-            self.pump(0.15)
-
-        post()
-        self.assertTrue(app.chrome_live())
-        self.type_bpm("100")
-        # Chrome keeps playing, but the preview must not start by itself at the changed tempo.
-        for _ in range(6):
-            post()
-        self.assertFalse(app.chrome_live())
-        self.assertIn("not following", app.chrome_text)
-        self.assertIsNone(app.playing)
-        # Play now plays here instead of asking Chrome
-        app.toggle_play()
-        self.assertTrue(self.pump(10, lambda: app.playing is not None))
-        self.assertFalse(app.playing.get("follow"))
-        app.on_stop()
-        app.reset_bpm()
-        post()
-        self.assertTrue(app.chrome_live())
-        self.assertNoErrors()
-
     def test_pedal_readout_and_stopping_with_a_tempo_change(self):
         self.open_song()
         app = self.app
@@ -1241,115 +1414,6 @@ class Pedal(GuiCase):
         self.assertNoErrors()
 
 
-class Chrome(GuiCase):
-    def test_chrome_follow_with_no_extension_reports_waiting(self):
-        self.open_song()
-        self.pump(0.5)
-        self.assertNotIn("Traceback", self.app.chrome_label["text"])
-        self.assertNoErrors()
-
-    def test_posted_state_is_followed_without_errors(self):
-        self.open_song()
-        app = self.app
-        now = int(time.time() * 1000)
-        for measure in (0, 1, 2, 3):
-            app.bridge.receive({
-                "songId": self.tab.song_id, "title": "Test Song", "playing": True, "measure": measure,
-                "markAt": now + measure * 2000, "markFraction": 0.1, "speed": 100, "sentAt": now,
-            })
-            self.pump(0.15)
-        app.bridge.receive({"playing": False, "measure": None})
-        self.pump(0.2)
-        app.bridge.receive({"garbage": object.__class__.__name__})
-        self.pump(0.2)
-        self.assertNoErrors()
-
-    def state(self, measure, **extra):
-        base = {"songId": self.tab.song_id, "title": "Test Song", "playing": True, "measure": measure,
-                "markAt": time.time() * 1000, "markFraction": 0.0, "speed": 100}
-        base.update(extra)
-        return base
-
-    def test_chrome_target_maps_tab_bars_onto_midi_bars_through_the_line_up(self):
-        self.open_song()
-        app = self.app
-        bar_ms = app.view["bar_ms"]
-        shift = app.view["tab_shift"]
-        self.assertEqual(shift, 2)
-        target, tab_bar, midi_bar = app.chrome_target(self.state(0, markFraction=0.25))
-        self.assertEqual((tab_bar, midi_bar), (1, 1 + shift))
-        length = bar_ms[midi_bar] - bar_ms[midi_bar - 1]
-        self.assertAlmostEqual(target, bar_ms[midi_bar - 1] + 0.25 * length, delta=60)
-        # moving the line-up one bar later moves the target one bar later
-        app.on_shift(1)
-        _t, _tb, moved = app.chrome_target(self.state(0))
-        self.assertEqual(moved, midi_bar + 1)
-
-    def test_chrome_target_elapsed_time_is_capped_and_paused_means_no_elapsed(self):
-        self.open_song()
-        app = self.app
-        late = self.state(3, markAt=time.time() * 1000 - 60_000)
-        _t, _tb, midi_bar = app.chrome_target(late)
-        length = app.view["bar_ms"][midi_bar] - app.view["bar_ms"][midi_bar - 1]
-        target = app.chrome_target(late)[0]
-        self.assertLessEqual(target, app.view["bar_ms"][midi_bar - 1] + length * 1.5 + 1)
-        paused = app.chrome_target(self.state(3, playing=False, markAt=time.time() * 1000 - 60_000))[0]
-        self.assertAlmostEqual(paused, app.view["bar_ms"][midi_bar - 1], delta=1)
-
-    def test_chrome_target_outside_the_song_is_none(self):
-        self.open_song()
-        app = self.app
-        self.assertIsNone(app.chrome_target(self.state(500)))
-        for _ in range(60):
-            app.on_shift(1)
-        self.assertIsNone(app.chrome_target(self.state(0)))
-        self.assertNoErrors()
-
-    def test_chrome_state_reasons(self):
-        self.open_song()
-        app = self.app
-        self.assertIn("not connected", app.chrome_state()[1])
-        app.bridge.receive(self.state(1, songId=999999))
-        self.assertIn("Chrome: showing", app.chrome_state()[1])
-        app.bridge.receive(self.state(None))
-        self.assertIn("cursor not visible", app.chrome_state()[1])
-        app.bridge.receive(self.state("junk"))
-        self.assertIn("cursor not visible", app.chrome_state()[1])
-        app.bridge.receive(self.state(2))
-        state, why = app.chrome_state()
-        self.assertEqual((state["measure"], why), (2, ""))
-
-    def test_follow_does_not_start_audio_for_a_slowed_tab(self):
-        self.open_song()
-        app = self.app
-        for _ in range(10):
-            app.bridge.receive(self.state(2, speed=50))
-            if self.pump(0.3, lambda: "50%" in app.chrome_label["text"]):
-                break
-        self.assertIsNone(app.playing)
-        self.assertIn("50%", app.chrome_label["text"])
-
-    def test_frozen_chrome_setup_copies_the_helper_to_a_stable_folder(self):
-        from tests.support import ROOT as repo
-
-        with mock.patch.object(finder, "FROZEN", True), mock.patch.object(finder, "BUNDLE", repo), \
-                mock.patch.object(finder.subprocess, "Popen") as popen:
-            self.app.chrome_setup()
-            self.app.chrome_setup()  # twice: the copy must overwrite, not fail
-        copied = self.base / "local" / "chrome-extension"
-        for name in ("manifest.json", "content.js"):
-            self.assertTrue((copied / name).is_file(), name)
-        popen.assert_called()
-        shown = " ".join(message.replace("\\\\", "\\") for kind, message in self.dialogs if kind == "ask")
-        self.assertIn(str(copied), shown)
-
-    def test_chrome_setup_dialog_does_not_crash(self):
-        with mock.patch.object(finder.subprocess, "Popen") as popen:
-            self.app.chrome_setup()
-        self.assertTrue(any(kind == "ask" for kind, _ in self.dialogs))
-        popen.assert_called()
-
-
 class Quit(GuiCase):
     def test_quit_with_unsaved_edits_asks_and_can_be_declined(self):
         self.open_song()
@@ -1364,6 +1428,75 @@ class Quit(GuiCase):
         with self.assertRaises(tk.TclError):
             app.root.winfo_exists()
             app.root.update()
+
+
+class Themes(GuiCase):
+    def test_the_view_menu_switches_ink_dusk_and_paper(self):
+        app = self.app
+        labels = [
+            app.view_menu.entrycget(index, "label")
+            for index in range(app.view_menu.index("end") + 1)
+            if app.view_menu.type(index) != "separator"
+        ]
+        self.assertEqual(labels[-5:], ["Color scheme", "Ink", "Dusk", "Paper", "Customize colors…"])
+        songsterr = [
+            app.songsterr_menu.entrycget(index, "label")
+            for index in range(app.songsterr_menu.index("end") + 1)
+            if app.songsterr_menu.type(index) != "separator"
+        ]
+        self.assertFalse(any("Chrome" in label for label in songsterr))
+        ink = str(app.roll.canvas["bg"]).lower()
+        app.theme_var.set("Paper")
+        app.on_theme()
+        self.assertNotEqual(str(app.roll.canvas["bg"]).lower(), ink)
+        self.assertEqual(str(app.root.cget("bg")).lower(), finder.INK.lower())
+        self.assertEqual(app.settings["theme"], "Paper")
+        app.theme_var.set("Dusk")
+        app.on_theme()
+        self.assertNotEqual(str(app.roll.canvas["bg"]).lower(), ink)
+        app.theme_var.set("Ink")
+        app.on_theme()
+        self.assertEqual(str(app.roll.canvas["bg"]).lower(), ink)
+        self.assertEqual(app.settings["theme"], "Ink")
+        self.assertNoErrors()
+
+    def test_paper_keeps_colored_text_dark_enough_to_read(self):
+        app = self.app
+        app.theme_var.set("Paper")
+        app.on_theme()
+        page = finder.drum_roll.CHART_BG
+        for color, amount in (("#6fb0e8", 0.5), ("#e8a24a", 0.85), ("#e87fb0", 0.92), ("#e6d3a8", 1), ("#9be8a8", 0.85)):
+            ink = finder.drum_roll.readable(page, color, amount)
+            self.assertGreaterEqual(finder.drum_roll.contrast(page, ink), 4.5)
+        self.assertGreaterEqual(finder.drum_roll.contrast(finder.INK, finder.MUTED), 4.5)
+        self.assertGreaterEqual(finder.drum_roll.contrast(finder.INK, finder.TEXT), 7)
+        # A dark page keeps the original tint, so Ink does not shift.
+        self.assertEqual(
+            finder.drum_roll.readable("#171a21", "#e2694a", 0.85),
+            finder.drum_roll.mix("#171a21", "#e2694a", 0.85),
+        )
+        app.theme_var.set("Ink")
+        app.on_theme()
+        self.assertNoErrors()
+
+    def test_customize_colors_remembers_a_change_for_this_scheme(self):
+        app = self.app
+        app.customize_colors()
+        self.assertTrue(app._color_dialog.winfo_exists())
+        app.set_scheme_color("rolls.page", "#123456")
+        self.assertEqual(finder.drum_roll.CHART_BG, "#123456")
+        self.assertEqual(app.settings["colorOverrides"]["Ink"]["rolls.page"], "#123456")
+        app.theme_var.set("Paper")
+        app.on_theme()
+        self.assertNotEqual(finder.drum_roll.CHART_BG, "#123456")
+        app.theme_var.set("Ink")
+        app.on_theme()
+        self.assertEqual(finder.drum_roll.CHART_BG, "#123456")
+        app.reset_scheme_colors()
+        self.assertEqual(finder.drum_roll.CHART_BG.lower(), finder.theme.base_color("Ink", "rolls.page").lower())
+        self.assertNotIn("Ink", app.settings.get("colorOverrides") or {})
+        app._color_dialog.destroy()
+        self.assertNoErrors()
 
 
 if __name__ == "__main__":

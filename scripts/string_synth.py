@@ -45,10 +45,11 @@ def from_kept(tracks, convert) -> list[tuple]:
 
 
 def from_tab(mapped, tuning: list[int], kind: str) -> list[tuple]:
-    """Notes from tab_roll.map_notes output: (ms, length ms, string, fret, flags). Tied notes ring on."""
+    """Notes from tab_roll.map_notes output: (ms, length ms, string, fret, flags, ...). Tied notes ring on."""
     out: list[list] = []
     last: dict[int, list] = {}
-    for ms, length, string, fret, flags in mapped:
+    for item in mapped:
+        ms, length, string, fret, flags = item[:5]
         if string >= len(tuning):
             continue
         previous = last.get(string)
